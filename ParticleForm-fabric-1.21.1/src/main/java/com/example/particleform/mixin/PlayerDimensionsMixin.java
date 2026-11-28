@@ -9,16 +9,16 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
-/** Makes your hitbox 1 x 1 x 1 (a full block) while you are a block. */
+/** Makes your hitbox one block while you are a block, and the size of the mob while you are a mob. */
 @Mixin(PlayerEntity.class)
-public class PlayerDimensionsMixin {
-	// require = 0: if this method name is wrong the game still starts, it just keeps the normal hitbox.
+public abstract class PlayerDimensionsMixin {
 	@Inject(method = "getBaseDimensions", at = @At("HEAD"), cancellable = true, require = 0)
 	private void particleform$blockHitbox(EntityPose pose, CallbackInfoReturnable<EntityDimensions> cir) {
-		if (!ParticleSwarm.blockHitbox) return;
 		PlayerEntity self = (PlayerEntity) (Object) this;
-		if (self.getUuid().equals(ParticleSwarm.hitboxPlayer)) {
-			cir.setReturnValue(EntityDimensions.changing(1.0f, 1.0f).withEyeHeight(0.8f));
+		if (ParticleSwarm.blockHitbox && self.getUuid().equals(ParticleSwarm.hitboxPlayer)) {
+			float w = ParticleSwarm.hitboxWidth;
+			float h = ParticleSwarm.hitboxHeight;
+			cir.setReturnValue(EntityDimensions.changing(w, h).withEyeHeight(h * 0.85F));
 		}
 	}
 }
