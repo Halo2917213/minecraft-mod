@@ -60,6 +60,8 @@ import net.minecraft.item.ItemStack;
 import net.minecraft.registry.tag.BlockTags;
 import net.minecraft.registry.tag.FluidTags;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.sound.SoundCategory;
+import net.minecraft.sound.SoundEvents;
 import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.text.Text;
 import net.minecraft.util.Identifier;
@@ -87,6 +89,8 @@ public final class ParticleSwarm {
 	/** True while you are a block: the mixin makes your hitbox 1x1x1. */
 	public static volatile boolean blockHitbox;
 	public static volatile java.util.UUID hitboxPlayer;
+	/** The size of that hitbox: 1 x 1 as a block, or the size of the mob you have become. */
+	public static volatile float hitboxWidth = 1f, hitboxHeight = 1f;
 
 	// ---- tuning ----
 	private static final int MAX = Template.CAP;
@@ -174,6 +178,10 @@ public final class ParticleSwarm {
 	private int mimicTicks;              // ticks left of that wrapping before you take its shape
 	private float mimicW, mimicH;        // the mob's size
 	private final float[] mimicR = new float[MAX], mimicG = new float[MAX], mimicB = new float[MAX];
+	private EntityType<?> mimicType;      // what you have become
+	private int mimicSwing;              // ticks left of the attack swing
+	private int mimicSoundTimer;         // ticks until the mob makes a noise
+	private boolean atkWas;              // left click was held last tick
 	private Entity mimicEntity;          // a spare copy of the mob, used to read its real model
 	private Identifier mimicTex;         // the mob's real texture
 	private boolean mimicGeneric;        // a guessed shape built from the mob's size, with colours from all of its texture
@@ -403,8 +411,13 @@ public final class ParticleSwarm {
 
 	/** Makes your hitbox one block (1x1x1) while you are a block. The PlayerDimensionsMixin reads blockHitbox. */
 	private void updateHitbox(MinecraftClient mc, ClientPlayerEntity p, boolean on) {
-		if (blockHitbox == on) return;
+		// as a mob you get that mob's size, as a block you get 1 x 1 x 1
+		float w = on && mimicActive ? Math.max(0.3f, mimicW) : 1f;
+		float h = on && mimicActive ? Math.max(0.3f, mimicH) : 1f;
+		if (blockHitbox == on && hitboxWidth == w && hitboxHeight == h) return;
 		blockHitbox = on;
+		hitboxWidth = w;
+		hitboxHeight = h;
 		hitboxPlayer = p.getUuid();
 		p.calculateDimensions();
 		MinecraftServer server = mc.getServer();
@@ -908,6 +921,9 @@ public final class ParticleSwarm {
 		}
 		NativeImage img = tex == null ? null : armorImage(mc, tex);
 		mimicTex = tex;
+		mimicType = e.getType();
+		mimicSwing = 0;
+		mimicSoundTimer = 100;
 		mimicEntity = null;
 		try {
 			mimicEntity = e.getType().create(mc.world);
@@ -966,6 +982,7 @@ public final class ParticleSwarm {
 	/** Goes back to being a plain block. */
 	private void releasePossession() {
 		mimicEntity = null;
+		mimicType = null;
 		mimicActive = false;
 		mimicId = -1;
 		mimicTicks = 0;
@@ -988,6 +1005,49 @@ public final class ParticleSwarm {
 			b = new Box(p.getX() - hw, p.getY(), p.getZ() - hw, p.getX() + hw, p.getY() + mimicH, p.getZ() + hw);
 		}
 		shellTargets(b.expand(0.03), n);
+	}
+
+	/** Left click as a mob: it attacks in its own way. Every few seconds it also makes its own noise. */
+	private void mobActionKey(MinecraftClient mc, ClientPlayerEntity p) {
+		boolean down = mc.currentScreen == null && mc.options.attackKey.isPressed();
+		boolean pressed = down && !atkWas;
+		atkWas = down;
+		if (!mimicActive || mimicTicks > 0) return;
+
+		if (--mimicSoundTimer <= 0) {
+			playMobSound(mc, p);
+			mimicSoundTimer = 100 + rng.nextInt(180);
+		}
+		if (!pressed || actionCooldown > 0) return;
+		mimicSwing = 10;
+		actionCooldown = 15;
+		if (mimicType == EntityType.CREEPER) {
+			// a creeper fizzes and bursts into pixels, with no real explosion
+			scatter(2.2f);
+			mc.world.playSound(p, p.getX(), p.getY(), p.getZ(), SoundEvents.ENTITY_CREEPER_PRIMED, SoundCategory.HOSTILE, 1f, 1f);
+		} else {
+			double yaw = Math.toRadians(p.getYaw());
+			Vec3d v = p.getVelocity();
+			p.setVelocity(v.x - Math.sin(yaw) * 0.5, Math.max(v.y, 0.1), v.z + Math.cos(yaw) * 0.5);
+			playMobSound(mc, p);
+		}
+	}
+
+	/** Makes the mob's own noise. A spare mob on the world's side makes the sound, so this works in single player only. */
+	private void playMobSound(MinecraftClient mc, ClientPlayerEntity p) {
+		MinecraftServer server = mc.getServer();
+		if (server == null || mimicType == null) return;
+		final java.util.UUID id = p.getUuid();
+		final EntityType<?> type = mimicType;
+		server.execute(() -> {
+			ServerPlayerEntity sp = server.getPlayerManager().getPlayer(id);
+			if (sp == null) return;
+			Entity ent = type.create(sp.getServerWorld());
+			if (ent instanceof MobEntity mob) {
+				mob.setPosition(sp.getX(), sp.getY(), sp.getZ());
+				mob.playAmbientSound();
+			}
+		});
 	}
 
 	/** Records every flat face the mob's own model draws: four corners, each with a position and a texture spot. */
@@ -1054,6 +1114,13 @@ public final class ParticleSwarm {
 				le.prevHeadYaw = p.headYaw;
 				le.age = p.age;
 				le.limbAnimator.updateLimbs(p.limbAnimator.getSpeed(), 1f);
+				if (mimicSwing > 0) { // left click: the mob's own attack animation
+					le.handSwingProgress = (11 - mimicSwing) / 10f;
+					le.lastHandSwingProgress = (10 - mimicSwing) / 10f;
+				} else {
+					le.handSwingProgress = 0f;
+					le.lastHandSwingProgress = 0f;
+				}
 			}
 			final Capture main = new Capture();
 			final boolean[] used = {false};
@@ -1067,6 +1134,7 @@ public final class ParticleSwarm {
 			var renderer = mc.getEntityRenderDispatcher().getRenderer(me);
 			((net.minecraft.client.render.entity.EntityRenderer) renderer).render(me, me.getYaw(), 1f, new MatrixStack(), provider, 15728880);
 
+			if (mimicSwing > 0) mimicSwing--;
 			java.util.List<float[]> v = main.verts;
 			int quads = v.size() / 4;
 			if (quads < 4) return false;
@@ -1342,6 +1410,7 @@ public final class ParticleSwarm {
 		dashKey(mc, p);
 		copyKey(mc, p);
 		possessKey(mc, p);
+		mobActionKey(mc, p);
 		boolean possessing = mimicActive;
 		boolean disguised = eff == Form.DISGUISE && block != null && disguise != null;
 
@@ -1926,7 +1995,8 @@ public final class ParticleSwarm {
 			float cx = -body.x[i] / 16f;
 			float cy = (24f - body.y[i]) / 16f;
 			float cz = -body.z[i] / 16f;
-			litCube(buf, matrices.peek(), cx, cy, cz, h, wornR[i], wornG[i], wornB[i], lm);
+			if (mimicActive) litCube(buf, matrices.peek(), cx, cy, cz, h, mimicR[i], mimicG[i], mimicB[i], lm);
+			else litCube(buf, matrices.peek(), cx, cy, cz, h, wornR[i], wornG[i], wornB[i], lm);
 		}
 		return true;
 	}
