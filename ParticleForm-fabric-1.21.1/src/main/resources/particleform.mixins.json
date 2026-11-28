@@ -1,10 +1,13 @@
+
 {
   "required": true,
   "package": "com.example.particleform.mixin",
   "compatibilityLevel": "JAVA_21",
   "client": [
     "PlayerEntityRendererMixin",
-    "SpriteContentsAccessor"
+    "SpriteContentsAccessor",
+    "PlayerHandMixin",
+    "PlayerDimensionsMixin"
   ],
   "injectors": { "defaultRequire": 1 }
 }
