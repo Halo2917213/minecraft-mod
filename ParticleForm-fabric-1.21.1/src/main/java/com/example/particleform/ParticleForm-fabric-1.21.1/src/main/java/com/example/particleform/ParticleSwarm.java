@@ -167,9 +167,12 @@ public final class ParticleSwarm {
 	private final java.util.List<Copy> copies = new java.util.ArrayList<>();
 	private boolean nWas;
 
-	// ---- controlling a mob (M) ----
-	private int possessedId = -1;        // the mob wrapped in your pixels, or -1
-	private java.util.UUID possessedUuid;
+	// ---- turning into a mob (M) ----
+	private boolean mimicActive;         // you look like a pixelated mob
+	private int mimicId = -1;            // the mob your pixels first wrap around
+	private int mimicTicks;              // ticks left of that wrapping before you take its shape
+	private float mimicW, mimicH;        // the mob's size
+	private final float[] mimicR = new float[MAX], mimicG = new float[MAX], mimicB = new float[MAX];
 	private boolean mWas;
 
 	private boolean jWas, kWas;          // J / K were held last tick
@@ -716,29 +719,25 @@ public final class ParticleSwarm {
 		p.sendMessage(Text.literal("Pixel copy made (" + copies.size() + "/" + MAX_COPIES + ") - K removes all"), true);
 	}
 
-	/** M: while melted into a puddle (Block form, hold Shift), wrap the nearest mob in your pixels and control it. M again lets it go. */
+	/** M: while melted into a puddle (Block form, hold Shift), wrap the nearest mob and become a pixelated copy of it. M again turns you back. */
 	private void possessKey(MinecraftClient mc, ClientPlayerEntity p) {
 		boolean down = mc.currentScreen == null && InputUtil.isKeyPressed(mc.getWindow().getHandle(), GLFW.GLFW_KEY_M);
 		boolean pressed = down && !mWas;
 		mWas = down;
 		if (!pressed) return;
 
-		if (possessedId != -1) {
+		if (mimicActive) {
 			releasePossession();
-			p.sendMessage(Text.literal("Mob released"), true);
+			p.sendMessage(Text.literal("Back to a block"), true);
 			return;
 		}
 		if (eff != Form.CUBE || melt < 0.5f) {
 			p.sendMessage(Text.literal("Melt into a puddle first (G to Block form, hold Shift), then press M near a mob"), true);
 			return;
 		}
-		if (mc.getServer() == null) {
-			p.sendMessage(Text.literal("Mob control works in single player only"), true);
-			return;
-		}
 		Entity best = null;
-		double bestDist = 25.0;
-		for (Entity ent : mc.world.getOtherEntities(p, p.getBoundingBox().expand(5.0), ent -> ent instanceof MobEntity)) {
+		double bestDist = 36.0;
+		for (Entity ent : mc.world.getOtherEntities(p, p.getBoundingBox().expand(6.0), ent -> ent instanceof MobEntity)) {
 			double d = ent.squaredDistanceTo(p);
 			if (d < bestDist) {
 				bestDist = d;
@@ -749,62 +748,75 @@ public final class ParticleSwarm {
 			p.sendMessage(Text.literal("No mob close enough"), true);
 			return;
 		}
-		possessedId = best.getId();
-		possessedUuid = best.getUuid();
-		p.sendMessage(Text.literal("Controlling: ").append(best.getName()).append(Text.literal(" (M lets go)")), true);
+		startMimic(mc, best);
+		p.sendMessage(Text.literal("Turning into: ").append(best.getName()).append(Text.literal(" (M turns back)")), true);
 	}
 
-	/** The mob copies your movement, jumps when you jump, and faces where you look. Single player only. */
-	private void updatePossession(MinecraftClient mc, ClientPlayerEntity p) {
-		if (possessedId == -1) return;
-		Entity e = mc.world.getEntityById(possessedId);
-		MinecraftServer server = mc.getServer();
-		if (e == null || !e.isAlive() || server == null) {
-			releasePossession();
-			p.sendMessage(Text.literal("Lost the mob"), true);
-			return;
+	/** Reads the mob's own texture so your pixels get its colours, and remembers its size. */
+	@SuppressWarnings({"unchecked", "rawtypes"})
+	private void startMimic(MinecraftClient mc, Entity e) {
+		Identifier tex = null;
+		try {
+			var renderer = mc.getEntityRenderDispatcher().getRenderer(e);
+			tex = ((net.minecraft.client.render.entity.EntityRenderer) renderer).getTexture(e);
+		} catch (Exception ex) {
+			ParticleFormClient.LOGGER.warn("Could not find the texture of {}", e.getType(), ex);
 		}
-		final java.util.UUID mobId = possessedUuid;
-		final java.util.UUID playerId = p.getUuid();
-		final Vec3d pv = p.getVelocity();
-		final float yaw = p.getYaw(), pitch = p.getPitch();
-		final boolean jump = p.input.jumping;
-		server.execute(() -> {
-			ServerPlayerEntity sp = server.getPlayerManager().getPlayer(playerId);
-			if (sp == null) return;
-			if (!(sp.getServerWorld().getEntity(mobId) instanceof MobEntity mob)) return;
-			mob.setAiDisabled(true);
-			mob.setYaw(yaw);
-			mob.setBodyYaw(yaw);
-			mob.setHeadYaw(yaw);
-			mob.setPitch(pitch);
-			double vy = mob.getVelocity().y;
-			if (jump && mob.isOnGround()) vy = 0.42;
-			mob.setVelocity(pv.x, vy, pv.z);
-			mob.velocityModified = true;
-		});
+		NativeImage img = tex == null ? null : armorImage(mc, tex);
+		int total = 0;
+		float[] pr = new float[0], pg = new float[0], pb = new float[0];
+		if (img != null) {
+			int w = img.getWidth(), h = img.getHeight();
+			pr = new float[w * h]; pg = new float[w * h]; pb = new float[w * h];
+			for (int j = 0; j < h; j++) {
+				for (int i = 0; i < w; i++) {
+					int c = img.getColor(i, j); // ABGR
+					if ((c >>> 24) < 128) continue;
+					pr[total] = (c & 255) / 255f;
+					pg[total] = ((c >> 8) & 255) / 255f;
+					pb[total] = ((c >> 16) & 255) / 255f;
+					total++;
+				}
+			}
+		}
+		for (int i = 0; i < MAX; i++) {
+			if (total > 0) {
+				int k = rng.nextInt(total);
+				mimicR[i] = pr[k]; mimicG[i] = pg[k]; mimicB[i] = pb[k];
+			} else {
+				mimicR[i] = mimicG[i] = mimicB[i] = 0.6f;
+			}
+		}
+		mimicW = e.getWidth();
+		mimicH = e.getHeight();
+		mimicId = e.getId();
+		mimicTicks = 24;
+		mimicActive = true;
 	}
 
-	/** Gives the mob its own mind back. */
+	/** Goes back to being a plain block. */
 	private void releasePossession() {
-		if (possessedId == -1) return;
-		final java.util.UUID mobId = possessedUuid;
-		possessedId = -1;
-		possessedUuid = null;
-		MinecraftClient mc = MinecraftClient.getInstance();
-		MinecraftServer server = mc.getServer();
-		if (server == null || mc.player == null) return;
-		final java.util.UUID playerId = mc.player.getUuid();
-		server.execute(() -> {
-			ServerPlayerEntity sp = server.getPlayerManager().getPlayer(playerId);
-			if (sp == null) return;
-			if (sp.getServerWorld().getEntity(mobId) instanceof MobEntity mob) mob.setAiDisabled(false);
-		});
+		mimicActive = false;
+		mimicId = -1;
+		mimicTicks = 0;
 	}
 
-	/** Spreads the pixels over the surface of the mob's hitbox so it looks built out of pixels. */
-	private void possessTargets(Entity e, int n) {
-		Box b = e.getBoundingBox().expand(0.03);
+	/** First your pixels wrap around the mob, then they gather into its shape where you stand. */
+	private void mimicTargets(MinecraftClient mc, ClientPlayerEntity p, int n) {
+		Entity e = mimicTicks > 0 ? mc.world.getEntityById(mimicId) : null;
+		if (mimicTicks > 0) mimicTicks--;
+		Box b;
+		if (e != null) {
+			b = e.getBoundingBox();
+		} else {
+			double hw = mimicW / 2.0;
+			b = new Box(p.getX() - hw, p.getY(), p.getZ() - hw, p.getX() + hw, p.getY() + mimicH, p.getZ() + hw);
+		}
+		shellTargets(b.expand(0.03), n);
+	}
+
+	/** Spreads the pixels over the surface of a box so it looks built out of pixels. */
+	private void shellTargets(Box b, int n) {
 		double dx = b.getLengthX(), dy = b.getLengthY(), dz = b.getLengthZ();
 		double ax = dy * dz, ay = dx * dz, az = dx * dy;
 		double total = 2.0 * (ax + ay + az);
@@ -910,8 +922,7 @@ public final class ParticleSwarm {
 		dashKey(mc, p);
 		copyKey(mc, p);
 		possessKey(mc, p);
-		updatePossession(mc, p);
-		boolean possessing = possessedId != -1;
+		boolean possessing = mimicActive;
 		boolean disguised = eff == Form.DISGUISE && block != null && disguise != null;
 
 		if (disguised) {
@@ -1030,11 +1041,8 @@ public final class ParticleSwarm {
 			}
 		}
 
-		// a mob wrapped in your pixels: the pixels become a pixelated shell around it
-		if (possessing) {
-			Entity target = mc.world.getEntityById(possessedId);
-			if (target != null) possessTargets(target, n);
-		}
+		// turning into a mob: the pixels wrap around it, then take its shape where you stand
+		if (possessing) mimicTargets(mc, p, n);
 
 		// crouch in Block form (G) to melt into a puddle; let go to rebuild. Swarm form never melts.
 		boolean blockForm = eff == Form.CUBE;
@@ -1071,7 +1079,7 @@ public final class ParticleSwarm {
 
 		// carry particles along with you, except when they are locked to the block grid
 		double dx = 0, dy = 0, dz = 0;
-		if (hasLast && !disguised && !possessing) {
+		if (hasLast && !disguised) {
 			dx = px - lastX;
 			dy = py - lastY;
 			dz = pz - lastZ;
@@ -1105,7 +1113,9 @@ public final class ParticleSwarm {
 
 			// colour: your skin, except a disguise takes the block's colours
 			float cr, cg, cb;
-			if (disguised) {
+			if (possessing) {
+				cr = mimicR[i]; cg = mimicG[i]; cb = mimicB[i];
+			} else if (disguised) {
 				int j = blockOrder[(int) ((long) i * block.count / n)];
 				cr = block.r[j]; cg = block.g[j]; cb = block.b[j];
 			} else if (boat) {
