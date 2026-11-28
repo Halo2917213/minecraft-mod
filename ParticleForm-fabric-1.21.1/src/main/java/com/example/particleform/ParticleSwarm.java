@@ -19,6 +19,8 @@ import net.minecraft.client.util.math.MatrixStack;
 import net.minecraft.entity.EntityPose;
 import net.minecraft.item.BlockItem;
 import net.minecraft.item.ItemStack;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.text.Text;
 import net.minecraft.util.Identifier;
 import net.minecraft.util.math.BlockPos;
@@ -69,6 +71,9 @@ public final class ParticleSwarm {
 	private double lastX, lastY, lastZ;
 	private boolean hasLast;
 	private float light = 1f;
+	private int age;
+	private float melt; // 0 = solid shape, 1 = fully melted puddle
+	private volatile boolean grantedFlight;
 
 	/** True while particles (or a disguise) are showing, so the normal player model should be hidden. */
 	public boolean hasForm() {
@@ -82,6 +87,7 @@ public final class ParticleSwarm {
 
 	public void reset() {
 		form = Form.HUMAN;
+		grantedFlight = false;
 		clear();
 	}
 
@@ -93,6 +99,7 @@ public final class ParticleSwarm {
 		cell = null;
 		settle = 0;
 		returning = 0;
+		melt = 0f;
 	}
 
 	public void nextForm(ClientPlayerEntity p) {
@@ -105,9 +112,104 @@ public final class ParticleSwarm {
 		disguise = null;
 		cell = null;
 		settle = 0;
+		melt = 0f;
 		returning = next == Form.HUMAN && haveForm ? RETURN_TICKS : 0;
 		// the disguise message is sent once the block is known
 		if (next != Form.DISGUISE) p.sendMessage(Text.literal(next.label), true);
+	}
+
+	// ---------------------------------------------------------------- flight
+
+	/**
+	 * Single player only: Swarm form lets you fly like in Creative (double-tap jump).
+	 * Leaving Swarm form removes flight straight away; the fall that follows does no damage.
+	 */
+	public void updateFlight(MinecraftClient mc, ClientPlayerEntity p) {
+		MinecraftServer server = mc.getServer();
+		if (server == null) return;
+		boolean want = form == Form.SWARM;
+		if (!want && !grantedFlight) return;
+		java.util.UUID id = p.getUuid();
+		server.execute(() -> {
+			ServerPlayerEntity sp = server.getPlayerManager().getPlayer(id);
+			if (sp == null) return;
+			if (sp.isCreative() || sp.isSpectator()) {
+				grantedFlight = false;
+			} else if (want) {
+				if (!sp.getAbilities().allowFlying) {
+					sp.getAbilities().allowFlying = true;
+					sp.sendAbilitiesUpdate();
+				}
+				grantedFlight = true;
+			} else if (grantedFlight) {
+				if (sp.getAbilities().allowFlying) {
+					sp.getAbilities().allowFlying = false;
+					sp.getAbilities().flying = false;
+					sp.sendAbilitiesUpdate();
+				}
+				sp.fallDistance = 0f;
+				if (sp.isOnGround() || sp.isTouchingWater()) grantedFlight = false;
+			}
+		});
+	}
+
+	/** Flying shape: a spiralling comet when moving, a slow whirlwind when hovering. */
+	private void flightTargets(ClientPlayerEntity p, int n, double mx, double my, double mz) {
+		double speed = Math.sqrt(mx * mx + my * my + mz * mz);
+		boolean moving = speed > 0.08;
+		Vec3d dir = moving ? new Vec3d(mx / speed, my / speed, mz / speed) : new Vec3d(0, 1, 0);
+		Vec3d side = Math.abs(dir.y) > 0.95 ? new Vec3d(1, 0, 0) : dir.crossProduct(new Vec3d(0, 1, 0)).normalize();
+		Vec3d up = side.crossProduct(dir);
+		double length = Math.min(4.0, 1.0 + speed * 4.0);
+		double cx = p.getX(), cy = p.getY() + 0.9, cz = p.getZ();
+
+		for (int i = 0; i < n; i++) {
+			double t = 1.0 - (double) i / n;          // 0 = front (your head), 1 = tail (your feet)
+			double spread = ((i * 0.618034) % 1.0);   // fixed random-looking value per particle
+			double angle, radius, along;
+			if (moving) {
+				angle = i * 2.399963 + age * 0.35 - t * 6.0;
+				radius = (0.15 + 0.4 * Math.sin(Math.PI * Math.min(1.0, t * 1.4 + 0.15))) * Math.sqrt(spread);
+				along = 0.4 - t * length;
+				tsz[i] = (float) (1.15 - 0.75 * t);
+			} else {
+				angle = i * 2.399963 + age * 0.22;
+				radius = 0.2 + 0.45 * (1.0 - t) + 0.2 * spread;
+				along = 0.9 - t * 1.8;
+				tsz[i] = 0.85f;
+			}
+			double c = Math.cos(angle) * radius, s = Math.sin(angle) * radius;
+			tx[i] = cx + dir.x * along + side.x * c + up.x * s;
+			ty[i] = cy + dir.y * along + side.y * c + up.y * s;
+			tz[i] = cz + dir.z * along + side.z * c + up.z * s;
+		}
+	}
+
+	/** Slumps the cube or disguise into a round puddle of pixels, top first. */
+	private void meltTargets(ClientPlayerEntity p, int n, boolean disguised) {
+		double px = p.getX(), py = p.getY(), pz = p.getZ();
+		double bx = disguised ? cell.getX() + 0.5 : px;
+		double by = disguised ? cell.getY() : py;
+		double bz = disguised ? cell.getZ() + 0.5 : pz;
+		double cx = MathHelper.lerp((double) melt, bx, px);
+		double cz = MathHelper.lerp((double) melt, bz, pz);
+
+		for (int i = 0; i < n; i++) {
+			double height = MathHelper.clamp(ty[i] - by, 0.0, 1.0);
+			double m = MathHelper.clamp(melt * 1.8 - (1.0 - height) * 0.8, 0.0, 1.0);
+			m = m * m * (3.0 - 2.0 * m);
+
+			double angle = i * 2.399963;
+			double radius = Math.sqrt((i * 0.754877) % 1.0) * 1.25;
+			// uneven, slowly oozing edge
+			radius *= 1.0 + 0.18 * Math.sin(angle * 3.0) * Math.sin(angle * 5.0 + p.age * 0.05);
+			double thickness = 0.04 + 0.14 * Math.max(0.0, 1.0 - radius / 1.25) * ((i * 0.618034) % 1.0);
+
+			tx[i] = cx + MathHelper.lerp(m, tx[i] - bx, Math.cos(angle) * radius);
+			ty[i] = MathHelper.lerp(m, ty[i], py + thickness);
+			tz[i] = cz + MathHelper.lerp(m, tz[i] - bz, Math.sin(angle) * radius);
+			tsz[i] = (float) MathHelper.lerp(m, (double) tsz[i], 1.4);
+		}
 	}
 
 	// ------------------------------------------------------------------ tick
@@ -154,9 +256,21 @@ public final class ParticleSwarm {
 				tz[i] = pz + c[2] / 16.0;
 				tsz[i] = 1f;
 			}
+		} else if (form == Form.SWARM && p.getAbilities().flying) {
+			age++;
+			flightTargets(p, n, hasLast ? px - lastX : 0, hasLast ? py - lastY : 0, hasLast ? pz - lastZ : 0);
 		} else {
 			bodyTargets(body, p, n);
 			for (int i = 0; i < n; i++) tsz[i] = body.size[bodyOrder[i]] * 0.95f;
+		}
+
+		// hold sneak in block form to melt into a puddle; let go to rebuild
+		boolean blockForm = form == Form.CUBE || form == Form.DISGUISE;
+		if (blockForm && p.isSneaking() && p.isOnGround()) melt = Math.min(1f, melt + 0.04f);
+		else melt = Math.max(0f, melt - 0.08f);
+		if (blockForm && melt > 0f) {
+			if (disguised) settle = 0;
+			meltTargets(p, n, disguised);
 		}
 
 		// new particles start exactly on your body
@@ -379,7 +493,7 @@ public final class ParticleSwarm {
 	// ---------------------------------------------------------------- render
 
 	private boolean solid() {
-		return form == Form.DISGUISE && disguise != null && cell != null && settle >= SETTLE_TICKS;
+		return form == Form.DISGUISE && disguise != null && cell != null && settle >= SETTLE_TICKS && melt <= 0f;
 	}
 
 	/** Once the particles have settled, draws the real block so the disguise blends into the world. */
@@ -396,8 +510,8 @@ public final class ParticleSwarm {
 	}
 
 	public void render(MatrixStack matrices, Vec3d cam, float delta, boolean firstPerson) {
-		if (active == 0 || solid()) return;
-		if (firstPerson && form == Form.DISGUISE) return;
+		// first person looks completely normal
+		if (firstPerson || active == 0 || solid()) return;
 		Matrix4f m = matrices.peek().getPositionMatrix();
 		BufferBuilder buf = Tessellator.getInstance().begin(VertexFormat.DrawMode.QUADS, VertexFormats.POSITION_COLOR);
 
@@ -409,7 +523,6 @@ public final class ParticleSwarm {
 			float cx = (float) (ox[i] + (x[i] - ox[i]) * delta - cam.x);
 			float cy = (float) (oy[i] + (y[i] - oy[i]) * delta - cam.y);
 			float cz = (float) (oz[i] + (z[i] - oz[i]) * delta - cam.z);
-			if (firstPerson && cx * cx + cy * cy + cz * cz < 0.6f) continue;
 
 			float h = sz[i] * (1f / 16f) * 0.5f;
 			float cr = r[i] * light, cg = g[i] * light, cb = b[i] * light;

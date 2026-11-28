@@ -39,8 +39,9 @@ public class ParticleFormClient implements ClientModInitializer {
 			while (humanKey.wasPressed()) {
 				if (mc.player != null) SWARM.setForm(mc.player, ParticleSwarm.Form.HUMAN);
 			}
-			if (SWARM.busy() && mc.player != null && mc.world != null && !mc.isPaused()) {
-				SWARM.tick(mc, mc.player);
+			if (mc.player != null && mc.world != null && !mc.isPaused()) {
+				SWARM.updateFlight(mc, mc.player);
+				if (SWARM.busy()) SWARM.tick(mc, mc.player);
 			}
 		});
 
