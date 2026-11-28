@@ -1,3 +1,4 @@
+
 package com.example.particleform;
 
 import com.mojang.blaze3d.systems.RenderSystem;
@@ -49,7 +50,7 @@ public final class ParticleSwarm {
 	private static final int RETURN_TICKS = 12;  // time to gather up before turning human again
 	private static final int GRID = 16;          // particles along one cube edge
 	private static final int CUBE_POINTS = 6 * GRID * GRID;
-	private static final int BORROW_PERCENT = 40; // share of your pixels lent to a block you leave behind
+	private static final int BLOCK_STEPS = 5;     // each block takes 1/5 (20%) of your pixels; the 5th recalls everything
 
 	private final double[] x = new double[MAX], y = new double[MAX], z = new double[MAX];
 	private final double[] ox = new double[MAX], oy = new double[MAX], oz = new double[MAX];
@@ -84,10 +85,9 @@ public final class ParticleSwarm {
 	private final float[][] boatPoints = makeBoatPoints();
 
 	// ---- block left behind (J) ----
-	private boolean anchored;            // a full block is waiting somewhere
-	private BlockState anchorState;
-	private BlockPos anchorPos;
-	private boolean jWas;                // J was held last tick
+	private final java.util.List<BlockState> anchorStates = new java.util.ArrayList<>(); // blocks left behind, in order
+	private final java.util.List<BlockPos> anchorPositions = new java.util.ArrayList<>();
+	private boolean jWas, kWas;          // J / K were held last tick
 
 	/** True while particles (or a disguise) are showing, so the normal player model should be hidden. */
 	public boolean hasForm() {
@@ -96,14 +96,14 @@ public final class ParticleSwarm {
 
 	/** True when anything needs updating each tick. */
 	public boolean busy() {
-		return form != Form.HUMAN || haveForm || anchored;
+		return form != Form.HUMAN || haveForm || !anchorPositions.isEmpty();
 	}
 
 	public void reset() {
 		form = Form.HUMAN;
 		grantedFlight = false;
-		anchored = false;
-		anchorState = null;
+		anchorStates.clear();
+		anchorPositions.clear();
 		clear();
 	}
 
@@ -344,40 +344,68 @@ public final class ParticleSwarm {
 
 	// ------------------------------------------------------- block left behind
 
-	/** The share of your pixels that are away in the block while it is out, and that fly back when it is recalled. */
-	private static boolean isBorrowed(int i) {
-		return (i * 37) % 100 < BORROW_PERCENT;
+	/** Which fifth of your pixels a particle belongs to: 0 to 4. Spread evenly over your whole body. */
+	private static int group(int i) {
+		return ((i * 37) % 100) * BLOCK_STEPS / 100;
 	}
 
-	/** J: leave a full copy of your disguise block here, or recall it. */
-	private void anchorKey(MinecraftClient mc, ClientPlayerEntity p) {
-		boolean down = mc.currentScreen == null
-			&& InputUtil.isKeyPressed(mc.getWindow().getHandle(), GLFW.GLFW_KEY_J);
-		boolean pressed = down && !jWas;
-		jWas = down;
-		if (!pressed) return;
+	/** True while this particle is away inside one of the blocks left behind. */
+	private boolean isAway(int i) {
+		return group(i) < anchorPositions.size();
+	}
 
-		if (anchored) {
-			// the block turns back into pixels that fly to you
-			if (haveForm && anchorPos != null) {
-				for (int i = 0; i < active; i++) {
-					if (!isBorrowed(i)) continue;
-					x[i] = ox[i] = anchorPos.getX() + 0.5 + (rng.nextDouble() - .5);
-					y[i] = oy[i] = anchorPos.getY() + 0.5 + (rng.nextDouble() - .5);
-					z[i] = oz[i] = anchorPos.getZ() + 0.5 + (rng.nextDouble() - .5);
-				}
+	private void recallAll(ClientPlayerEntity p, String message) {
+		// the pixels reappear inside their block and fly back to you
+		if (haveForm) {
+			for (int i = 0; i < active; i++) {
+				int gi = group(i);
+				if (gi >= anchorPositions.size()) continue;
+				BlockPos at = anchorPositions.get(gi);
+				x[i] = ox[i] = at.getX() + 0.5 + (rng.nextDouble() - .5);
+				y[i] = oy[i] = at.getY() + 0.5 + (rng.nextDouble() - .5);
+				z[i] = oz[i] = at.getZ() + 0.5 + (rng.nextDouble() - .5);
 			}
-			anchored = false;
-			anchorState = null;
-			p.sendMessage(Text.literal("Block recalled"), true);
-		} else if (form == Form.DISGUISE && disguise != null) {
-			anchorState = disguise;
-			anchorPos = cell != null ? cell : BlockPos.ofFloored(p.getX(), p.getY() + 0.5, p.getZ());
-			anchored = true;
-			p.sendMessage(Text.literal("Block left behind - press J to recall"), true);
-		} else {
-			p.sendMessage(Text.literal("Disguise as a block first (G), then press J"), true);
 		}
+		anchorStates.clear();
+		anchorPositions.clear();
+		p.sendMessage(Text.literal(message), true);
+	}
+
+	/** J: leave another block (20% of your pixels) here. K: recall every block. Hitting 0% recalls everything. */
+	private void anchorKey(MinecraftClient mc, ClientPlayerEntity p) {
+		long window = mc.getWindow().getHandle();
+		boolean jDown = mc.currentScreen == null && InputUtil.isKeyPressed(window, GLFW.GLFW_KEY_J);
+		boolean kDown = mc.currentScreen == null && InputUtil.isKeyPressed(window, GLFW.GLFW_KEY_K);
+		boolean jPressed = jDown && !jWas;
+		boolean kPressed = kDown && !kWas;
+		jWas = jDown;
+		kWas = kDown;
+
+		if (kPressed) {
+			if (anchorPositions.isEmpty()) p.sendMessage(Text.literal("No blocks to recall"), true);
+			else recallAll(p, "All blocks recalled");
+			return;
+		}
+		if (!jPressed) return;
+
+		if (form != Form.DISGUISE || disguise == null) {
+			p.sendMessage(Text.literal("Disguise as a block first (G), then press J"), true);
+			return;
+		}
+		BlockPos here = cell != null ? cell : BlockPos.ofFloored(p.getX(), p.getY() + 0.5, p.getZ());
+		if (anchorPositions.contains(here)) {
+			p.sendMessage(Text.literal("There is already a block here - move first"), true);
+			return;
+		}
+		if (anchorPositions.size() + 1 >= BLOCK_STEPS) {
+			// that would leave you with 0% pixels
+			recallAll(p, "0% pixels left - all blocks recalled");
+			return;
+		}
+		anchorStates.add(disguise);
+		anchorPositions.add(here);
+		int left = 100 - anchorPositions.size() * 100 / BLOCK_STEPS;
+		p.sendMessage(Text.literal("Block left behind - " + left + "% pixels left (K recalls all)"), true);
 	}
 
 	// ------------------------------------------------------------------ tick
@@ -692,8 +720,9 @@ public final class ParticleSwarm {
 
 	/** The block left behind with J: a complete real block, so no pixels are missing from it. */
 	private void drawAnchor(MinecraftClient mc, MatrixStack matrices, VertexConsumerProvider consumers, Vec3d cam) {
-		if (!anchored || anchorState == null || anchorPos == null) return;
-		drawRealBlock(mc, matrices, consumers, cam, anchorState, anchorPos);
+		for (int k = 0; k < anchorPositions.size(); k++) {
+			drawRealBlock(mc, matrices, consumers, cam, anchorStates.get(k), anchorPositions.get(k));
+		}
 	}
 
 	private static void drawRealBlock(MinecraftClient mc, MatrixStack matrices, VertexConsumerProvider consumers,
@@ -720,7 +749,7 @@ public final class ParticleSwarm {
 		for (int k = 0; k < 4; k++) buf.vertex(m, 0f, 0f, 0f).color(0f, 0f, 0f, 1f);
 
 		for (int i = 0; i < active; i++) {
-			if (anchored && isBorrowed(i)) continue; // these pixels are out in the block you left behind
+			if (isAway(i)) continue; // these pixels are out in the blocks you left behind
 			if (sz[i] < 0.02f) continue;
 			float cx = (float) (ox[i] + (x[i] - ox[i]) * delta - cam.x);
 			float cy = (float) (oy[i] + (y[i] - oy[i]) * delta - cam.y);
