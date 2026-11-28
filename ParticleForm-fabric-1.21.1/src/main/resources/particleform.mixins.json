@@ -6,7 +6,8 @@
     "PlayerEntityRendererMixin",
     "SpriteContentsAccessor",
     "PlayerHandMixin",
-    "PlayerDimensionsMixin"
+    "PlayerDimensionsMixin",
+    "HeldItemMixin"
   ],
   "injectors": { "defaultRequire": 1 }
 }
