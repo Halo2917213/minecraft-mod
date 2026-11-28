@@ -6,6 +6,7 @@ import net.minecraft.block.BlockState;
 import net.minecraft.block.Blocks;
 import net.minecraft.block.LeavesBlock;
 import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.network.AbstractClientPlayerEntity;
 import net.minecraft.client.network.ClientPlayerEntity;
 import net.minecraft.client.render.BufferBuilder;
 import net.minecraft.client.render.BufferRenderer;
@@ -38,15 +39,23 @@ import net.minecraft.util.math.Vec3d;
 import org.joml.Matrix4f;
 import org.lwjgl.glfw.GLFW;
 
-/** A swarm of cube "particles" that morphs between your body, a skin-coloured cube and a real block. */
+/** A swarm of cube "particles" that morphs between your body and a real block. Crouch in Swarm form to become a block. */
 public final class ParticleSwarm {
 	public enum Form {
 		HUMAN("Human form"), SWARM("Swarm form"), CUBE("Cube form"), DISGUISE("Disguised");
 
 		final String label;
 		Form(String label) { this.label = label; }
-		Form next() { return values()[(ordinal() + 1) % values().length]; }
+		/** G only switches between Human and Swarm now. Crouching in Swarm form turns you into a block. */
+		Form next() { return this == HUMAN ? SWARM : HUMAN; }
 	}
+
+	/** The one swarm in the game (used by the hand mixin). */
+	public static ParticleSwarm instance;
+
+	/** True while you are a block: the mixin makes your hitbox 1x1x1. */
+	public static volatile boolean blockHitbox;
+	public static volatile java.util.UUID hitboxPlayer;
 
 	// ---- tuning ----
 	private static final int MAX = Template.CAP;
@@ -54,6 +63,7 @@ public final class ParticleSwarm {
 	private static final float STIFF = 0.32f;    // pull towards target
 	private static final int SETTLE_TICKS = 16;  // time before a disguise turns into the real block
 	private static final int RETURN_TICKS = 12;  // time to gather up before turning human again
+	private static final int MELT_DELAY = 30;    // ticks of crouching as a block before you melt into a puddle
 	private static final int GRID = 16;          // particles along one cube edge
 	private static final int CUBE_POINTS = 6 * GRID * GRID;
 	private static final int BLOCK_STEPS = 5;     // each block takes 1/5 (20%) of your pixels; the 5th recalls everything
@@ -70,6 +80,9 @@ public final class ParticleSwarm {
 	private final float[][] cubePoints = makeCubePoints();
 
 	private Form form = Form.HUMAN;
+	/** What you actually look like this tick: Swarm form while crouching counts as DISGUISE (a block). */
+	private Form eff = Form.HUMAN;
+	private int crouchTicks;
 	private int active;
 	private boolean haveForm;
 	private Template body, block;
@@ -116,6 +129,10 @@ public final class ParticleSwarm {
 	private boolean wasGround = true;    // for the ground slam
 	private float airMin;                // fastest fall speed since you left the ground
 
+	public ParticleSwarm() {
+		instance = this;
+	}
+
 	/** True while particles (or a disguise) are showing, so the normal player model should be hidden. */
 	public boolean hasForm() {
 		return haveForm;
@@ -128,11 +145,15 @@ public final class ParticleSwarm {
 
 	public void reset() {
 		form = Form.HUMAN;
+		eff = Form.HUMAN;
 		grantedFlight = false;
 		anchorStates.clear();
 		anchorPositions.clear();
 		anchorSolid.clear();
 		copies.clear();
+		MinecraftClient mc = MinecraftClient.getInstance();
+		if (blockHitbox && mc.player != null) updateHitbox(mc, mc.player, false);
+		else blockHitbox = false;
 		clear();
 	}
 
@@ -146,6 +167,7 @@ public final class ParticleSwarm {
 		returning = 0;
 		melt = 0f;
 		boatTicks = 0;
+		crouchTicks = 0;
 	}
 
 	public void nextForm(ClientPlayerEntity p) {
@@ -160,9 +182,28 @@ public final class ParticleSwarm {
 		settle = 0;
 		melt = 0f;
 		boatTicks = 0;
+		crouchTicks = 0;
 		returning = next == Form.HUMAN && haveForm ? RETURN_TICKS : 0;
 		// the disguise message is sent once the block is known
 		if (next != Form.DISGUISE) p.sendMessage(Text.literal(next.label), true);
+	}
+
+	// --------------------------------------------------------------- hitbox
+
+	/** Makes your hitbox one block (1x1x1) while you are a block. The PlayerDimensionsMixin reads blockHitbox. */
+	private void updateHitbox(MinecraftClient mc, ClientPlayerEntity p, boolean on) {
+		if (blockHitbox == on) return;
+		blockHitbox = on;
+		hitboxPlayer = p.getUuid();
+		p.calculateDimensions();
+		MinecraftServer server = mc.getServer();
+		if (server != null) {
+			java.util.UUID id = p.getUuid();
+			server.execute(() -> {
+				ServerPlayerEntity sp = server.getPlayerManager().getPlayer(id);
+				if (sp != null) sp.calculateDimensions();
+			});
+		}
 	}
 
 	// ---------------------------------------------------------------- flight
@@ -435,8 +476,8 @@ public final class ParticleSwarm {
 		}
 		if (!jPressed) return;
 
-		if (form != Form.DISGUISE || disguise == null) {
-			p.sendMessage(Text.literal("Disguise as a block first (G), then press J"), true);
+		if (eff != Form.DISGUISE || disguise == null) {
+			p.sendMessage(Text.literal("Crouch (Shift) in Swarm form to become a block, then press J"), true);
 			return;
 		}
 		BlockPos here = cell != null ? cell : BlockPos.ofFloored(p.getX(), p.getY() + 0.5, p.getZ());
@@ -649,10 +690,27 @@ public final class ParticleSwarm {
 
 	public void tick(MinecraftClient mc, ClientPlayerEntity p) {
 		if (form == Form.HUMAN && (returning <= 0 || --returning <= 0)) {
+			eff = Form.HUMAN;
+			updateHitbox(mc, p, false);
 			anchorKey(mc, p); // the block you left behind stays until you press J
 			clear();
 			return;
 		}
+
+		// Crouching in Swarm form turns you into a block (held block, tree above you, or the ground under you).
+		boolean blockMode = form == Form.SWARM && p.isSneaking()
+			&& !p.getAbilities().flying && !p.isTouchingWater() && !p.isFallFlying();
+		eff = blockMode ? Form.DISGUISE : form;
+		if (eff == Form.DISGUISE) {
+			crouchTicks++;
+		} else {
+			crouchTicks = 0;
+			disguise = null;
+			cell = null;
+			settle = 0;
+		}
+		updateHitbox(mc, p, eff == Form.DISGUISE);
+
 		updateBody(p);
 		if (body == null) {
 			haveForm = false;
@@ -665,13 +723,13 @@ public final class ParticleSwarm {
 		updateBoat(mc, p);
 		boolean boat = boatTicks > 0;
 
-		if (form == Form.DISGUISE) {
+		if (eff == Form.DISGUISE) {
 			updateDisguise(mc, p);
 		}
 		anchorKey(mc, p);
 		dashKey(mc, p);
 		copyKey(mc, p);
-		boolean disguised = form == Form.DISGUISE && block != null && disguise != null;
+		boolean disguised = eff == Form.DISGUISE && block != null && disguise != null;
 
 		if (disguised) {
 			BlockPos now = BlockPos.ofFloored(px, py + 0.5, pz);
@@ -688,7 +746,7 @@ public final class ParticleSwarm {
 				tz[i] = cell.getZ() + 0.5 + block.z[j] / 16.0;
 				tsz[i] = 1.05f;
 			}
-		} else if (form == Form.CUBE || form == Form.DISGUISE) {
+		} else if (eff == Form.CUBE || eff == Form.DISGUISE) {
 			for (int i = 0; i < n; i++) {
 				float[] c = cubePoints[(int) ((long) i * CUBE_POINTS / n)];
 				tx[i] = px + c[0] / 16.0;
@@ -696,7 +754,7 @@ public final class ParticleSwarm {
 				tz[i] = pz + c[2] / 16.0;
 				tsz[i] = 1f;
 			}
-		} else if (form == Form.SWARM && p.getAbilities().flying) {
+		} else if (eff == Form.SWARM && p.getAbilities().flying) {
 			age++;
 			flightTargets(p, n, hasLast ? px - lastX : 0, hasLast ? py - lastY : 0, hasLast ? pz - lastZ : 0);
 		} else if (boat) {
@@ -707,7 +765,7 @@ public final class ParticleSwarm {
 		}
 
 		// after a slam, everything below the torso runs outwards like water, then flows back
-		if (slamTimer > 0 && form == Form.SWARM) {
+		if (slamTimer > 0 && eff == Form.SWARM) {
 			float prog = 1f - slamTimer / (float) SLAM_TICKS;
 			float spread = prog < 0.3f ? prog / 0.3f : prog > 0.7f ? (1f - prog) / 0.3f : 1f;
 			spread = spread * spread * (3f - 2f * spread);
@@ -722,9 +780,9 @@ public final class ParticleSwarm {
 			}
 		}
 
-		// hold sneak in block form to melt into a puddle; let go to rebuild
-		boolean blockForm = form == Form.CUBE || form == Form.DISGUISE;
-		if (blockForm && p.isSneaking() && p.isOnGround()) melt = Math.min(1f, melt + 0.04f);
+		// keep crouching as a block for a moment and you melt into a puddle; let go to rebuild
+		boolean blockForm = eff == Form.CUBE || eff == Form.DISGUISE;
+		if (blockForm && p.isSneaking() && p.isOnGround() && crouchTicks > MELT_DELAY) melt = Math.min(1f, melt + 0.04f);
 		else melt = Math.max(0f, melt - 0.08f);
 		if (blockForm && melt > 0f) {
 			if (disguised) settle = 0;
@@ -767,7 +825,7 @@ public final class ParticleSwarm {
 		if (!onGround) {
 			airMin = Math.min(airMin, (float) fall);
 		} else {
-			if (!wasGround && airMin < -0.55f && form == Form.SWARM && !boat) slam(n, -airMin, py);
+			if (!wasGround && airMin < -0.55f && eff == Form.SWARM && !boat) slam(n, -airMin, py);
 			airMin = 0f;
 		}
 		wasGround = onGround;
@@ -775,7 +833,7 @@ public final class ParticleSwarm {
 
 		if (slamTimer > 0) slamTimer--;
 		float stiff = slamTimer > 0 ? STIFF * 0.7f : STIFF;
-		float jitter = boat ? 0.003f : form == Form.SWARM ? 0.014f : form == Form.CUBE ? 0.006f : 0f;
+		float jitter = boat ? 0.003f : eff == Form.SWARM ? 0.014f : eff == Form.CUBE ? 0.006f : 0f;
 
 		for (int i = 0; i < n; i++) {
 			ox[i] = x[i]; oy[i] = y[i]; oz[i] = z[i];
@@ -795,7 +853,7 @@ public final class ParticleSwarm {
 				cr = q[3]; cg = q[4]; cb = q[5];
 			} else {
 				int rank = i;
-				if (form == Form.CUBE) {
+				if (eff == Form.CUBE) {
 					// particles sharing a cube point share a colour, which stops flickering
 					int point = (int) ((long) i * CUBE_POINTS / n);
 					rank = (int) ((long) point * n / CUBE_POINTS);
@@ -974,10 +1032,59 @@ public final class ParticleSwarm {
 		}
 	}
 
+	// ----------------------------------------------------------- first-person hand
+
+	/** True when your own arm should be drawn as pixels instead of the normal hand. */
+	public boolean handActive(AbstractClientPlayerEntity player) {
+		return haveForm && body != null && player == MinecraftClient.getInstance().player;
+	}
+
+	/**
+	 * Draws one arm as skin-coloured pixel cubes. Called from the hand mixin with the matrices that
+	 * Minecraft sets up for the first-person arm (model space: x = player's left, y down, z backwards).
+	 */
+	public boolean drawHand(MatrixStack matrices, boolean right) {
+		if (body == null) return false;
+		int want = right ? Template.R_ARM : Template.L_ARM;
+		Matrix4f m = matrices.peek().getPositionMatrix();
+		BufferBuilder buf = Tessellator.getInstance().begin(VertexFormat.DrawMode.QUADS, VertexFormats.POSITION_COLOR);
+		for (int k = 0; k < 4; k++) buf.vertex(m, 0f, 0f, 0f).color(0f, 0f, 0f, 1f);
+
+		float h = 0.5f / 16f * 0.95f;
+		float lit = Math.max(light, 0.6f);
+		for (int i = 0; i < body.count; i++) {
+			if (body.part[i] != want) continue;
+			// my body frame (x right, y up, z forward, pixels) -> Minecraft model space
+			float cx = -body.x[i] / 16f;
+			float cy = (24f - body.y[i]) / 16f;
+			float cz = -body.z[i] / 16f;
+			cube(buf, m, cx, cy, cz, h, body.r[i] * lit, body.g[i] * lit, body.b[i] * lit);
+		}
+
+		RenderSystem.setShader(GameRenderer::getPositionColorProgram);
+		RenderSystem.disableCull();
+		RenderSystem.disableBlend();
+		RenderSystem.enableDepthTest();
+		BufferRenderer.drawWithGlobalProgram(buf.end());
+		RenderSystem.enableCull();
+		return true;
+	}
+
+	/** A small cube with all six faces (the hand has no fixed camera direction to cull against). */
+	private static void cube(BufferBuilder buf, Matrix4f m, float cx, float cy, float cz, float h,
+			float cr, float cg, float cb) {
+		quad(buf, m, cx - h, cy + h, cz - h, cx + h, cy + h, cz - h, cx + h, cy + h, cz + h, cx - h, cy + h, cz + h, cr, cg, cb, 0.5f);
+		quad(buf, m, cx - h, cy - h, cz - h, cx + h, cy - h, cz - h, cx + h, cy - h, cz + h, cx - h, cy - h, cz + h, cr, cg, cb, 1.0f);
+		quad(buf, m, cx - h, cy - h, cz - h, cx - h, cy + h, cz - h, cx - h, cy + h, cz + h, cx - h, cy - h, cz + h, cr, cg, cb, 0.7f);
+		quad(buf, m, cx + h, cy - h, cz - h, cx + h, cy + h, cz - h, cx + h, cy + h, cz + h, cx + h, cy - h, cz + h, cr, cg, cb, 0.7f);
+		quad(buf, m, cx - h, cy - h, cz - h, cx + h, cy - h, cz - h, cx + h, cy + h, cz - h, cx - h, cy + h, cz - h, cr, cg, cb, 0.85f);
+		quad(buf, m, cx - h, cy - h, cz + h, cx + h, cy - h, cz + h, cx + h, cy + h, cz + h, cx - h, cy + h, cz + h, cr, cg, cb, 0.85f);
+	}
+
 	// ---------------------------------------------------------------- render
 
 	private boolean solid() {
-		return form == Form.DISGUISE && disguise != null && cell != null && settle >= SETTLE_TICKS && melt <= 0f;
+		return eff == Form.DISGUISE && disguise != null && cell != null && settle >= SETTLE_TICKS && melt <= 0f;
 	}
 
 	/**
