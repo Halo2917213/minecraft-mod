@@ -47,6 +47,7 @@ import net.minecraft.client.util.SkinTextures;
 import net.minecraft.client.util.math.MatrixStack;
 import net.minecraft.component.type.DyedColorComponent;
 import net.minecraft.entity.EntityPose;
+import net.minecraft.entity.EntityType;
 import net.minecraft.entity.EquipmentSlot;
 import net.minecraft.entity.attribute.EntityAttributeInstance;
 import net.minecraft.entity.attribute.EntityAttributeModifier;
@@ -173,7 +174,34 @@ public final class ParticleSwarm {
 	private int mimicTicks;              // ticks left of that wrapping before you take its shape
 	private float mimicW, mimicH;        // the mob's size
 	private final float[] mimicR = new float[MAX], mimicG = new float[MAX], mimicB = new float[MAX];
+	private boolean mimicPig;            // pigs get a proper pig shape; other mobs get a box for now
 	private boolean mWas;
+
+	/**
+	 * The pig's body parts in model pixels (x sideways, y down, z backwards, feet at y = 24):
+	 * x0, y0, z0, x1, y1, z1, texture u, texture v, texture box width, height, depth, leg swing (+1 / -1), leg pivot z.
+	 */
+	private static final double[][] PIG_PARTS = {
+		{-4, 8, -14, 4, 16, -6, 0, 0, 8, 8, 8, 0, 0},      // head
+		{-2, 12, -15, 2, 15, -14, 16, 16, 4, 3, 1, 0, 0},  // snout
+		{-5, 10, -8, 5, 18, 8, 28, 8, 10, 16, 8, 0, 0},    // body
+		{-5, 18, 5, -1, 24, 9, 0, 16, 4, 6, 4, 1, 7},      // back legs
+		{1, 18, 5, 5, 24, 9, 0, 16, 4, 6, 4, -1, 7},
+		{-5, 18, -7, -1, 24, -3, 0, 16, 4, 6, 4, -1, -5},  // front legs
+		{1, 18, -7, 5, 24, -3, 0, 16, 4, 6, 4, 1, -5}
+	};
+	private static final double[] PIG_CUM = new double[PIG_PARTS.length];
+	private static final double PIG_TOTAL;
+	static {
+		double sum = 0;
+		for (int k = 0; k < PIG_PARTS.length; k++) {
+			double[] q = PIG_PARTS[k];
+			double sx = q[3] - q[0], sy = q[4] - q[1], sz = q[5] - q[2];
+			sum += 2 * (sx * sy + sx * sz + sy * sz);
+			PIG_CUM[k] = sum;
+		}
+		PIG_TOTAL = sum;
+	}
 
 	private boolean jWas, kWas;          // J / K were held last tick
 	private boolean bWas, vWas;          // B (teleport) / V (dash) were held last tick
@@ -779,8 +807,24 @@ public final class ParticleSwarm {
 				}
 			}
 		}
+		mimicPig = e.getType() == EntityType.PIG;
 		for (int i = 0; i < MAX; i++) {
-			if (total > 0) {
+			if (mimicPig && img != null) {
+				// each part of the pig takes colours from its own area of the texture
+				double[] q = PIG_PARTS[pigPart(i)];
+				int u0 = (int) q[6], v0 = (int) q[7];
+				int rw = (int) (2 * (q[8] + q[10])), rh = (int) (q[10] + q[9]);
+				float cr = 0.93f, cg = 0.6f, cb = 0.6f;
+				for (int tries = 0; tries < 8; tries++) {
+					int tu = Math.min(img.getWidth() - 1, u0 + rng.nextInt(Math.max(1, rw)));
+					int tv = Math.min(img.getHeight() - 1, v0 + rng.nextInt(Math.max(1, rh)));
+					int c = img.getColor(tu, tv); // ABGR
+					if ((c >>> 24) < 128) continue;
+					cr = (c & 255) / 255f; cg = ((c >> 8) & 255) / 255f; cb = ((c >> 16) & 255) / 255f;
+					break;
+				}
+				mimicR[i] = cr; mimicG[i] = cg; mimicB[i] = cb;
+			} else if (total > 0) {
 				int k = rng.nextInt(total);
 				mimicR[i] = pr[k]; mimicG[i] = pg[k]; mimicB[i] = pb[k];
 			} else {
@@ -805,6 +849,10 @@ public final class ParticleSwarm {
 	private void mimicTargets(MinecraftClient mc, ClientPlayerEntity p, int n) {
 		Entity e = mimicTicks > 0 ? mc.world.getEntityById(mimicId) : null;
 		if (mimicTicks > 0) mimicTicks--;
+		if (e == null && mimicPig) {
+			pigTargets(p, n);
+			return;
+		}
 		Box b;
 		if (e != null) {
 			b = e.getBoundingBox();
@@ -813,6 +861,49 @@ public final class ParticleSwarm {
 			b = new Box(p.getX() - hw, p.getY(), p.getZ() - hw, p.getX() + hw, p.getY() + mimicH, p.getZ() + hw);
 		}
 		shellTargets(b.expand(0.03), n);
+	}
+
+	/** Which pig part a particle belongs to, in proportion to the part's surface area. */
+	private static int pigPart(int i) {
+		double t = ((i * 0.414214) % 1.0) * PIG_TOTAL;
+		for (int k = 0; k < PIG_CUM.length; k++) if (t < PIG_CUM[k]) return k;
+		return PIG_CUM.length - 1;
+	}
+
+	/** Builds a pig out of your pixels where you stand, facing the way your body faces. */
+	private void pigTargets(ClientPlayerEntity p, int n) {
+		double yaw = Math.toRadians(p.bodyYaw);
+		double fx = -Math.sin(yaw), fz = Math.cos(yaw);
+		double rx = -Math.cos(yaw), rz = -Math.sin(yaw);
+		float lp = p.limbAnimator.getPos();
+		float ls = Math.min(1f, p.limbAnimator.getSpeed());
+		double swing = MathHelper.cos(lp * 0.6662f) * 1.0 * ls;
+		float size = (float) Math.max(0.9, Math.sqrt(PIG_TOTAL / n) * 1.25);
+		for (int i = 0; i < n; i++) {
+			double[] q = PIG_PARTS[pigPart(i)];
+			double sx = q[3] - q[0], sy = q[4] - q[1], sz = q[5] - q[2];
+			double ax = sy * sz, ay = sx * sz, az = sx * sy;
+			double f = ((i * 0.236068) % 1.0) * (ax + ay + az);
+			double u = (i * 0.618034) % 1.0, v = (i * 0.754877) % 1.0;
+			double mx, my, mz;
+			if (f < ax) { // the two sides
+				mx = (i % 2 == 0) ? q[0] : q[3]; my = q[1] + u * sy; mz = q[2] + v * sz;
+			} else if (f < ax + ay) { // top and bottom
+				my = (i % 2 == 0) ? q[1] : q[4]; mx = q[0] + u * sx; mz = q[2] + v * sz;
+			} else { // front and back
+				mz = (i % 2 == 0) ? q[2] : q[5]; mx = q[0] + u * sx; my = q[1] + v * sy;
+			}
+			if (q[11] != 0) { // legs swing about the hip while you walk
+				double a = swing * q[11] * 0.8, c = Math.cos(a), sn = Math.sin(a);
+				double dy = my - 18, dz = mz - q[12];
+				my = 18 + dy * c - dz * sn;
+				mz = q[12] + dz * c + dy * sn;
+			}
+			tx[i] = p.getX() + rx * (mx / 16.0) + fx * (-mz / 16.0);
+			ty[i] = p.getY() + (24.0 - my) / 16.0;
+			tz[i] = p.getZ() + rz * (mx / 16.0) + fz * (-mz / 16.0);
+			tsz[i] = size;
+		}
 	}
 
 	/** Spreads the pixels over the surface of a box so it looks built out of pixels. */
