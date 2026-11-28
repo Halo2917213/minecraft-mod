@@ -2,6 +2,11 @@
 
 package com.example.particleform;
 
+import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.item.BowItem;
+import net.minecraft.item.CrossbowItem;
+import net.minecraft.util.Hand;
 import net.minecraft.util.Arm;
 import net.minecraft.util.math.RotationAxis;
 import com.example.particleform.mixin.SpriteContentsAccessor;
@@ -120,6 +125,7 @@ public final class ParticleSwarm {
 	private BlockPos cell;
 	private int settle, returning, retryCooldown;
 	private int appearing;      // ticks left of the ripple after leaving human form
+	private boolean acting;     // swinging, aiming or throwing: the arms must keep up
 	private double lastX, lastY, lastZ;
 	private boolean hasLast;
 	private float light = 1f;
@@ -171,6 +177,7 @@ public final class ParticleSwarm {
 
 	public ParticleSwarm() {
 		instance = this;
+		HudRenderCallback.EVENT.register((context, tickCounter) -> drawBlockBorder(context));
 	}
 
 	/** True while particles (or a disguise) are showing, so the normal player model should be hidden. */
@@ -953,12 +960,16 @@ public final class ParticleSwarm {
 		float stiff = slamTimer > 0 ? STIFF * 0.7f : STIFF;
 		float jitter = appearing > 0 || form == Form.HUMAN ? 0f : boat ? 0.003f : eff == Form.SWARM ? 0.014f : eff == Form.CUBE ? 0.006f : 0f;
 
+		boolean posed = acting && eff == Form.SWARM && !boat && !p.getAbilities().flying;
 		for (int i = 0; i < n; i++) {
 			ox[i] = x[i]; oy[i] = y[i]; oz[i] = z[i];
 			x[i] += dx; y[i] += dy; z[i] += dz;
-			vx[i] = vx[i] * DAMP + (float) (tx[i] - x[i]) * stiff + (rng.nextFloat() - .5f) * jitter;
-			vy[i] = vy[i] * DAMP + (float) (ty[i] - y[i]) * stiff + (rng.nextFloat() - .5f) * jitter;
-			vz[i] = vz[i] * DAMP + (float) (tz[i] - z[i]) * stiff + (rng.nextFloat() - .5f) * jitter;
+			int limb = posed ? body.part[bodyOrder[i]] : -1;
+			boolean quick = limb == Template.R_ARM || limb == Template.L_ARM; // fast arm movement
+			float keep = quick ? 0.15f : DAMP, pull = quick ? 0.75f : stiff;
+			vx[i] = vx[i] * keep + (float) (tx[i] - x[i]) * pull + (rng.nextFloat() - .5f) * jitter;
+			vy[i] = vy[i] * keep + (float) (ty[i] - y[i]) * pull + (rng.nextFloat() - .5f) * jitter;
+			vz[i] = vz[i] * keep + (float) (tz[i] - z[i]) * pull + (rng.nextFloat() - .5f) * jitter;
 			x[i] += vx[i]; y[i] += vy[i]; z[i] += vz[i];
 
 			// colour: your skin, except a disguise takes the block's colours
@@ -1114,6 +1125,40 @@ public final class ParticleSwarm {
 		ang[Template.L_LEG] = -sw;
 		ang[Template.R_ARM] = -sw * 0.7f;
 		ang[Template.L_ARM] = sw * 0.7f;
+		// attacking, drawing a bow, loading a crossbow and raising a trident
+		int mainArm = p.getMainArm() == Arm.LEFT ? Template.L_ARM : Template.R_ARM;
+		float inward = 0f; // how far the other arm reaches across your body
+		int otherArm = -1;
+		ItemStack using = p.isUsingItem() ? p.getActiveItem() : ItemStack.EMPTY;
+		int useArm = p.getActiveHand() == Hand.MAIN_HAND ? mainArm : opposite(mainArm);
+		ItemStack held = p.getMainHandStack();
+		boolean loaded = held.getItem() instanceof CrossbowItem && CrossbowItem.isCharged(held);
+		float pitch = (float) Math.toRadians(p.getPitch());
+		acting = false;
+		if (using.getItem() instanceof TridentItem) {
+			ang[useArm] = -3.3f; // arm up and back, ready to throw
+			acting = true;
+		} else if (using.getItem() instanceof BowItem || loaded) {
+			int aim = loaded ? mainArm : useArm;
+			otherArm = opposite(aim);
+			ang[aim] = -1.5708f + pitch;
+			ang[otherArm] = -1.5708f + pitch;
+			inward = 0.55f;
+			acting = true;
+		} else if (using.getItem() instanceof CrossbowItem) {
+			otherArm = opposite(useArm);
+			float pull = Math.min(1f, p.getItemUseTime() / 25f);
+			ang[useArm] = -0.9f;
+			ang[otherArm] = -1.2f + pull * 0.6f;
+			inward = 0.55f;
+			acting = true;
+		}
+		float swing = p.getHandSwingProgress(1f);
+		if (swing > 0f) {
+			int arm = p.preferredHand == Hand.OFF_HAND ? opposite(mainArm) : mainArm;
+			ang[arm] -= MathHelper.sin(MathHelper.sqrt(swing) * (float) Math.PI) * 1.8f;
+			acting = true;
+		}
 		float[] cs = new float[6], sn = new float[6];
 		for (int k = 0; k < 6; k++) {
 			cs[k] = MathHelper.cos(ang[k]);
@@ -1128,6 +1173,9 @@ public final class ParticleSwarm {
 			float lx = t.x[k], ly = t.y[k], lz = t.z[k];
 			int part = t.part[k];
 
+			if (part == otherArm) { // hands come together in front of you
+				lx -= Math.signum(lx) * inward * Math.max(0f, 22f - ly);
+			}
 			if (part >= Template.R_ARM) { // limb swing about shoulder / hip
 				float pivY = part <= Template.L_ARM ? 22f : 12f;
 				float dy = ly - pivY, dz = lz;
@@ -1253,6 +1301,45 @@ public final class ParticleSwarm {
 		return cached.orElse(null);
 	}
 
+	private static int opposite(int arm) {
+		return arm == Template.R_ARM ? Template.L_ARM : Template.R_ARM;
+	}
+
+	// ------------------------------------------------------------ block border
+
+	/** First person: pixels along the top and bottom of the screen show which block you are. */
+	private void drawBlockBorder(DrawContext context) {
+		MinecraftClient mc = MinecraftClient.getInstance();
+		if (eff != Form.DISGUISE || disguise == null || block == null || block.count == 0) return;
+		if (mc.options.hudHidden || !mc.options.getPerspective().isFirstPerson()) return;
+		int width = context.getScaledWindowWidth(), height = context.getScaledWindowHeight();
+		int size = Math.max(4, width / 64);
+		// the top strip uses the top of the block (grass), the bottom strip uses its sides (dirt)
+		java.util.List<Integer> upper = new java.util.ArrayList<>(), lower = new java.util.ArrayList<>();
+		for (int k = 0; k < block.count; k++) {
+			if (block.y[k] > 7.9f) upper.add(k);
+			else if (block.y[k] < 0f && block.y[k] > -7.9f) lower.add(k);
+		}
+		for (int row = 0; row < 4; row++) {
+			for (int col = 0; col * size < width; col++) {
+				int hash = ((col * 73856093) ^ (row * 19349663)) >>> 3;
+				if (row > 0 && hash % 4 < row) continue; // ragged inner edge
+				int x = col * size;
+				pixel(context, upper, hash, x, row * size, size, row);
+				int y = height - (row + 1) * size;
+				boolean overHotbar = x + size > width / 2 - 96 && x < width / 2 + 96 && y < height - size;
+				if (!overHotbar) pixel(context, lower, hash / 7, x, y, size, row);
+			}
+		}
+	}
+
+	private void pixel(DrawContext context, java.util.List<Integer> from, int hash, int x, int y, int size, int row) {
+		int k = from.isEmpty() ? hash % block.count : from.get(hash % from.size());
+		int alpha = 255 - row * 50;
+		int colour = alpha << 24 | (int) (block.r[k] * 255) << 16 | (int) (block.g[k] * 255) << 8 | (int) (block.b[k] * 255);
+		context.fill(x, y, x + size, y + size, colour);
+	}
+
 	// ----------------------------------------------------------- first-person hand
 
 	/** True when your own arm should be drawn as pixels instead of the normal hand. */
@@ -1370,6 +1457,22 @@ public final class ParticleSwarm {
 		matrices.push();
 		matrices.translate(hx / found - cam.x, hy / found - cam.y, hz / found - cam.z);
 		matrices.multiply(RotationAxis.POSITIVE_Y.rotationDegrees(-yaw - 90f)); // picture faces forward
+		// turn the weapon with the arm; when aiming or throwing, point it where you look
+		float turn;
+		boolean using = p.isUsingItem() && p.getActiveHand() == Hand.MAIN_HAND;
+		boolean aiming = ranged && (using && stack.getItem() instanceof BowItem
+			|| stack.getItem() instanceof CrossbowItem && CrossbowItem.isCharged(stack));
+		if (trident && using) {
+			turn = -45f - p.getPitch();
+		} else if (aiming) {
+			turn = -135f - p.getPitch();
+			grip = 0.5f;
+		} else {
+			float swing = p.getHandSwingProgress(delta);
+			turn = (float) Math.toDegrees(MathHelper.sin(MathHelper.sqrt(swing) * (float) Math.PI) * 1.8f);
+			if (p.preferredHand == Hand.OFF_HAND) turn = 0f;
+		}
+		matrices.multiply(RotationAxis.POSITIVE_Z.rotationDegrees(turn));
 		matrices.scale(size, size, size);
 		matrices.translate(-grip, -grip, -0.5f);
 		int lm = WorldRenderer.getLightmapCoordinates(mc.world, BlockPos.ofFloored(p.getEyePos()));
