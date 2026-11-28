@@ -3,7 +3,7 @@
   "id": "particleform",
   "version": "${version}",
   "name": "Particle Form",
-  "description": "Turn your body into particles coloured from your own skin, or collapse into a cube of the block you hold.",
+  "description": "Turn your body into particles coloured from your own skin, or collapse into a cube of the block you hold.  "icon": "assets/particleform/icon.png",",
   "authors": ["You"],
   "license": "MIT",
   "environment": "client",
