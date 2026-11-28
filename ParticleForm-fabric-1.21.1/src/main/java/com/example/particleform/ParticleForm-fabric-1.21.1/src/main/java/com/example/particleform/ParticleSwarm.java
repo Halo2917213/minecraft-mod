@@ -4,6 +4,7 @@ package com.example.particleform;
 import com.mojang.blaze3d.systems.RenderSystem;
 import net.minecraft.block.BlockState;
 import net.minecraft.block.Blocks;
+import net.minecraft.block.LeavesBlock;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.network.ClientPlayerEntity;
 import net.minecraft.client.render.BufferBuilder;
@@ -24,12 +25,14 @@ import net.minecraft.entity.attribute.EntityAttributeModifier;
 import net.minecraft.entity.attribute.EntityAttributes;
 import net.minecraft.item.BlockItem;
 import net.minecraft.item.ItemStack;
+import net.minecraft.registry.tag.BlockTags;
 import net.minecraft.registry.tag.FluidTags;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.text.Text;
 import net.minecraft.util.Identifier;
 import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Box;
 import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
 import org.joml.Matrix4f;
@@ -90,6 +93,19 @@ public final class ParticleSwarm {
 	// ---- block left behind (J) ----
 	private final java.util.List<BlockState> anchorStates = new java.util.ArrayList<>(); // blocks left behind, in order
 	private final java.util.List<BlockPos> anchorPositions = new java.util.ArrayList<>();
+	/** Per block: [0] = 0 waiting for you to step away, 1 placing, 2 a real solid block in the world, 3 visual only. */
+	private final java.util.List<int[]> anchorSolid = new java.util.ArrayList<>();
+	private int slamTimer;               // ticks left of the scatter after a ground slam
+
+	// ---- pixel copies (N) ----
+	private static final int MAX_COPIES = 5;
+	private static final class Copy {
+		double[] x, y, z;
+		float[] r, g, b, size;
+		int n;
+	}
+	private final java.util.List<Copy> copies = new java.util.ArrayList<>();
+	private boolean nWas;
 	private boolean jWas, kWas;          // J / K were held last tick
 	private boolean bWas, vWas;          // B (teleport) / V (dash) were held last tick
 	private int actionCooldown;          // ticks before the next dash or teleport
@@ -106,7 +122,7 @@ public final class ParticleSwarm {
 
 	/** True when anything needs updating each tick. */
 	public boolean busy() {
-		return form != Form.HUMAN || haveForm || !anchorPositions.isEmpty();
+		return form != Form.HUMAN || haveForm || !anchorPositions.isEmpty() || !copies.isEmpty();
 	}
 
 	public void reset() {
@@ -114,6 +130,8 @@ public final class ParticleSwarm {
 		grantedFlight = false;
 		anchorStates.clear();
 		anchorPositions.clear();
+		anchorSolid.clear();
+		copies.clear();
 		clear();
 	}
 
@@ -376,8 +394,10 @@ public final class ParticleSwarm {
 				z[i] = oz[i] = at.getZ() + 0.5 + (rng.nextDouble() - .5);
 			}
 		}
+		removeSolidBlocks();
 		anchorStates.clear();
 		anchorPositions.clear();
+		anchorSolid.clear();
 		p.sendMessage(Text.literal(message), true);
 	}
 
@@ -392,6 +412,7 @@ public final class ParticleSwarm {
 		kWas = kDown;
 		if (actionCooldown > 0) actionCooldown--;
 		updateHealth(mc);
+		updateSolid(mc, p);
 
 		boolean bDown = mc.currentScreen == null && InputUtil.isKeyPressed(window, GLFW.GLFW_KEY_B);
 		boolean bPressed = bDown && !bWas;
@@ -402,8 +423,13 @@ public final class ParticleSwarm {
 		}
 
 		if (kPressed) {
-			if (anchorPositions.isEmpty()) p.sendMessage(Text.literal("No blocks to recall"), true);
-			else recallAll(p, "All blocks recalled");
+			boolean hadCopies = !copies.isEmpty();
+			copies.clear();
+			if (anchorPositions.isEmpty()) {
+				p.sendMessage(Text.literal(hadCopies ? "Pixel copies removed" : "Nothing to recall"), true);
+			} else {
+				recallAll(p, hadCopies ? "All blocks recalled and copies removed" : "All blocks recalled");
+			}
 			return;
 		}
 		if (!jPressed) return;
@@ -424,6 +450,7 @@ public final class ParticleSwarm {
 		}
 		anchorStates.add(disguise);
 		anchorPositions.add(here);
+		anchorSolid.add(new int[] {0});
 		int left = 100 - anchorPositions.size() * 100 / BLOCK_STEPS;
 		p.sendMessage(Text.literal("Block left behind - " + left + "% pixels and health left (K recalls all)"), true);
 	}
@@ -448,6 +475,63 @@ public final class ParticleSwarm {
 					EntityAttributeModifier.Operation.ADD_MULTIPLIED_TOTAL));
 			}
 			if (sp.getHealth() > sp.getMaxHealth()) sp.setHealth(sp.getMaxHealth());
+		});
+	}
+
+	/** Once you step out of a block you left behind, a real solid block is placed there. Single player only. */
+	private void updateSolid(MinecraftClient mc, ClientPlayerEntity p) {
+		MinecraftServer server = mc.getServer();
+		if (server == null) return;
+		java.util.UUID id = p.getUuid();
+		for (int k = 0; k < anchorPositions.size(); k++) {
+			int[] st = anchorSolid.get(k);
+			if (st[0] != 0) continue;
+			BlockPos pos = anchorPositions.get(k);
+			if (p.getBoundingBox().intersects(new Box(pos))) continue; // never trap you inside it
+			st[0] = 1;
+			BlockState state = anchorStates.get(k);
+			server.execute(() -> {
+				ServerPlayerEntity sp = server.getPlayerManager().getPlayer(id);
+				if (sp == null) {
+					st[0] = 0;
+					return;
+				}
+				var world = sp.getServerWorld();
+				if (world.getBlockState(pos).isAir()) {
+					BlockState place = state.getBlock() instanceof LeavesBlock ? state.with(LeavesBlock.PERSISTENT, true) : state;
+					world.setBlockState(pos, place);
+					st[0] = 2;
+				} else {
+					st[0] = 3; // something is already there, so this one stays visual
+				}
+			});
+		}
+	}
+
+	/** Takes the real blocks back out of the world when you recall them. */
+	private void removeSolidBlocks() {
+		MinecraftClient mc = MinecraftClient.getInstance();
+		MinecraftServer server = mc.getServer();
+		if (server == null || mc.player == null) return;
+		java.util.List<BlockPos> ps = new java.util.ArrayList<>();
+		java.util.List<BlockState> sts = new java.util.ArrayList<>();
+		for (int k = 0; k < anchorPositions.size(); k++) {
+			if (anchorSolid.get(k)[0] == 2) {
+				ps.add(anchorPositions.get(k));
+				sts.add(anchorStates.get(k));
+			}
+		}
+		if (ps.isEmpty()) return;
+		java.util.UUID id = mc.player.getUuid();
+		server.execute(() -> {
+			ServerPlayerEntity sp = server.getPlayerManager().getPlayer(id);
+			if (sp == null) return;
+			var world = sp.getServerWorld();
+			for (int k = 0; k < ps.size(); k++) {
+				if (world.getBlockState(ps.get(k)).getBlock() == sts.get(k).getBlock()) {
+					world.setBlockState(ps.get(k), Blocks.AIR.getDefaultState());
+				}
+			}
 		});
 	}
 
@@ -483,7 +567,7 @@ public final class ParticleSwarm {
 			return;
 		}
 		BlockPos target = anchorPositions.get(best);
-		final double tx2 = target.getX() + 0.5, ty2 = target.getY(), tz2 = target.getZ() + 0.5;
+		final double tx2 = target.getX() + 0.5, ty2 = target.getY() + (anchorSolid.get(best)[0] == 2 ? 1.0 : 0.0), tz2 = target.getZ() + 0.5;
 		java.util.UUID id = p.getUuid();
 		server.execute(() -> {
 			ServerPlayerEntity sp = server.getPlayerManager().getPlayer(id);
@@ -494,6 +578,35 @@ public final class ParticleSwarm {
 		scatter(0.7f);
 		actionCooldown = 20;
 		p.sendMessage(Text.literal("Teleported"), true);
+	}
+
+	/** N: leave a still copy of your pixels, exactly as they look right now. The oldest goes after 5. */
+	private void copyKey(MinecraftClient mc, ClientPlayerEntity p) {
+		boolean down = mc.currentScreen == null && InputUtil.isKeyPressed(mc.getWindow().getHandle(), GLFW.GLFW_KEY_N);
+		boolean pressed = down && !nWas;
+		nWas = down;
+		if (!pressed) return;
+		if (!haveForm || active == 0) {
+			p.sendMessage(Text.literal("Turn into pixels first (G), then press N"), true);
+			return;
+		}
+		int count = 0;
+		for (int i = 0; i < active; i++) if (!isAway(i) && sz[i] >= 0.02f) count++;
+		Copy c = new Copy();
+		c.n = count;
+		c.x = new double[count]; c.y = new double[count]; c.z = new double[count];
+		c.r = new float[count]; c.g = new float[count]; c.b = new float[count]; c.size = new float[count];
+		int j = 0;
+		for (int i = 0; i < active; i++) {
+			if (isAway(i) || sz[i] < 0.02f) continue;
+			c.x[j] = x[i]; c.y[j] = y[i]; c.z[j] = z[i];
+			c.r[j] = r[i]; c.g[j] = g[i]; c.b[j] = b[i];
+			c.size[j] = sz[i];
+			j++;
+		}
+		copies.add(c);
+		if (copies.size() > MAX_COPIES) copies.remove(0);
+		p.sendMessage(Text.literal("Pixel copy made (" + copies.size() + "/" + MAX_COPIES + ") - K removes all"), true);
 	}
 
 	/** V: scatter into pixels and dash forward. */
@@ -518,16 +631,17 @@ public final class ParticleSwarm {
 		}
 	}
 
-	/** Landing hard in Swarm form throws the pixels out in a ring. */
+	/** Landing hard in Swarm form scatters the pixels in every direction. They drift for a moment, then reform. */
 	private void slam(int n, float fallSpeed) {
-		float power = Math.min(1.4f, 0.5f + fallSpeed * 0.6f);
+		float power = Math.min(1.8f, 0.7f + fallSpeed * 0.7f);
 		for (int i = 0; i < n; i++) {
 			double a = i * 2.399963;
-			float ring = 0.6f + (float) ((i * 0.754877) % 1.0) * 0.6f;
-			vx[i] += (float) Math.cos(a) * power * ring;
-			vz[i] += (float) Math.sin(a) * power * ring;
-			vy[i] += 0.1f + rng.nextFloat() * 0.15f;
+			float ring = 0.5f + rng.nextFloat();
+			vx[i] += (float) Math.cos(a) * power * ring * 0.8f + (rng.nextFloat() - .5f) * power;
+			vz[i] += (float) Math.sin(a) * power * ring * 0.8f + (rng.nextFloat() - .5f) * power;
+			vy[i] += 0.15f + rng.nextFloat() * 0.35f * power;
 		}
+		slamTimer = 14; // the spring is weak at first, so they stay scattered before coming back together
 	}
 
 	// ------------------------------------------------------------------ tick
@@ -555,6 +669,7 @@ public final class ParticleSwarm {
 		}
 		anchorKey(mc, p);
 		dashKey(mc, p);
+		copyKey(mc, p);
 		boolean disguised = form == Form.DISGUISE && block != null && disguise != null;
 
 		if (disguised) {
@@ -641,14 +756,16 @@ public final class ParticleSwarm {
 		wasGround = onGround;
 		lastX = px; lastY = py; lastZ = pz; hasLast = true;
 
+		if (slamTimer > 0) slamTimer--;
+		float stiff = slamTimer > 0 ? STIFF * (0.12f + 0.88f * (1f - slamTimer / 14f)) : STIFF;
 		float jitter = boat ? 0.003f : form == Form.SWARM ? 0.014f : form == Form.CUBE ? 0.006f : 0f;
 
 		for (int i = 0; i < n; i++) {
 			ox[i] = x[i]; oy[i] = y[i]; oz[i] = z[i];
 			x[i] += dx; y[i] += dy; z[i] += dz;
-			vx[i] = vx[i] * DAMP + (float) (tx[i] - x[i]) * STIFF + (rng.nextFloat() - .5f) * jitter;
-			vy[i] = vy[i] * DAMP + (float) (ty[i] - y[i]) * STIFF + (rng.nextFloat() - .5f) * jitter;
-			vz[i] = vz[i] * DAMP + (float) (tz[i] - z[i]) * STIFF + (rng.nextFloat() - .5f) * jitter;
+			vx[i] = vx[i] * DAMP + (float) (tx[i] - x[i]) * stiff + (rng.nextFloat() - .5f) * jitter;
+			vy[i] = vy[i] * DAMP + (float) (ty[i] - y[i]) * stiff + (rng.nextFloat() - .5f) * jitter;
+			vz[i] = vz[i] * DAMP + (float) (tz[i] - z[i]) * stiff + (rng.nextFloat() - .5f) * jitter;
 			x[i] += vx[i]; y[i] += vy[i]; z[i] += vz[i];
 
 			// colour: your skin, except a disguise takes the block's colours
@@ -708,6 +825,7 @@ public final class ParticleSwarm {
 	/** Picks the held full block, otherwise the ground under your feet. */
 	private void updateDisguise(MinecraftClient mc, ClientPlayerEntity p) {
 		BlockState next = heldBlock(mc, p);
+		if (next == null) next = treeAbove(mc, p); // under a tree you become its leaves or logs
 		if (next == null && (p.isOnGround() || disguise == null)) {
 			BlockPos under = BlockPos.ofFloored(p.getX(), p.getY() - 0.2, p.getZ());
 			BlockState ground = mc.world.getBlockState(under);
@@ -761,6 +879,17 @@ public final class ParticleSwarm {
 		java.util.Collections.shuffle(list, rng);
 		list.sort((a, c) -> Float.compare(a[1], c[1]));
 		return list.toArray(new float[0][]);
+	}
+
+	/** The leaves or log directly above you, if you are standing under a tree (up to 8 blocks up). */
+	private static BlockState treeAbove(MinecraftClient mc, ClientPlayerEntity p) {
+		BlockPos head = BlockPos.ofFloored(p.getX(), p.getY() + 1.8, p.getZ());
+		for (int k = 0; k < 8; k++) {
+			BlockState st = mc.world.getBlockState(head.up(k));
+			if (st.isIn(BlockTags.LEAVES) || st.isIn(BlockTags.LOGS)) return st.getBlock().getDefaultState();
+			if (st.isOpaque()) return null; // a roof or cave ceiling, not a tree
+		}
+		return null;
 	}
 
 	private static BlockState heldBlock(MinecraftClient mc, ClientPlayerEntity p) {
@@ -842,6 +971,7 @@ public final class ParticleSwarm {
 			Vec3d cam, boolean firstPerson) {
 		if (mc.world == null) return;
 		drawAnchor(mc, matrices, consumers, cam);
+		drawCopies(matrices, cam);
 		if (firstPerson || !haveForm) return;
 		if (!solid()) {
 			drawParticles(matrices, cam, mc.getRenderTickCounter().getTickDelta(false));
@@ -855,6 +985,7 @@ public final class ParticleSwarm {
 		float t = mc.world.getTime() + mc.getRenderTickCounter().getTickDelta(false);
 		for (int k = 0; k < anchorPositions.size(); k++) {
 			// a slow bob so your blocks can be told apart from real ones
+			if (anchorSolid.get(k)[0] == 2) continue; // the real block is in the world now
 			double lift = Math.sin(t * 0.12 + k * 1.7) * 0.035;
 			drawRealBlock(mc, matrices, consumers, cam, anchorStates.get(k), anchorPositions.get(k), lift);
 		}
@@ -873,6 +1004,40 @@ public final class ParticleSwarm {
 
 	/** Nothing to draw this late in the frame; see renderBlock. */
 	public void render(MatrixStack matrices, Vec3d cam, float delta, boolean firstPerson) {
+	}
+
+	/** The still pixel copies you left behind. */
+	private void drawCopies(MatrixStack matrices, Vec3d cam) {
+		if (copies.isEmpty()) return;
+		Matrix4f m = matrices.peek().getPositionMatrix();
+		BufferBuilder buf = Tessellator.getInstance().begin(VertexFormat.DrawMode.QUADS, VertexFormats.POSITION_COLOR);
+		for (int k = 0; k < 4; k++) buf.vertex(m, 0f, 0f, 0f).color(0f, 0f, 0f, 1f);
+
+		for (Copy c : copies) {
+			for (int i = 0; i < c.n; i++) {
+				float cx = (float) (c.x[i] - cam.x);
+				float cy = (float) (c.y[i] - cam.y);
+				float cz = (float) (c.z[i] - cam.z);
+				float h = c.size[i] * (1f / 16f) * 0.5f;
+				float cr = c.r[i] * light, cg = c.g[i] * light, cb = c.b[i] * light;
+
+				if (cy < 0) quad(buf, m, cx - h, cy + h, cz - h, cx + h, cy + h, cz - h, cx + h, cy + h, cz + h, cx - h, cy + h, cz + h, cr, cg, cb, 1.0f);
+				else quad(buf, m, cx - h, cy - h, cz - h, cx + h, cy - h, cz - h, cx + h, cy - h, cz + h, cx - h, cy - h, cz + h, cr, cg, cb, 0.5f);
+
+				float sx = cx < 0 ? cx + h : cx - h;
+				quad(buf, m, sx, cy - h, cz - h, sx, cy + h, cz - h, sx, cy + h, cz + h, sx, cy - h, cz + h, cr, cg, cb, 0.6f);
+
+				float szz = cz < 0 ? cz + h : cz - h;
+				quad(buf, m, cx - h, cy - h, szz, cx + h, cy - h, szz, cx + h, cy + h, szz, cx - h, cy + h, szz, cr, cg, cb, 0.8f);
+			}
+		}
+
+		RenderSystem.setShader(GameRenderer::getPositionColorProgram);
+		RenderSystem.disableCull();
+		RenderSystem.disableBlend();
+		RenderSystem.enableDepthTest();
+		BufferRenderer.drawWithGlobalProgram(buf.end());
+		RenderSystem.enableCull();
 	}
 
 	private void drawParticles(MatrixStack matrices, Vec3d cam, float delta) {
