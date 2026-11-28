@@ -1,4 +1,5 @@
 
+
 package com.example.particleform;
 
 import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
@@ -183,6 +184,9 @@ public final class ParticleSwarm {
 	private float flightLoss;            // 0 = all pixels, 1 = none left
 	private boolean flightExhausted;     // out of pixels: no flying until they are all back
 	private long lossStamp = -1;
+	/** Pixels left in the air behind you while you fly. Each entry: x, y, z, red, green, blue, age, delay before it flies back. */
+	private final java.util.ArrayDeque<double[]> flightTrail = new java.util.ArrayDeque<>();
+	private static final int MAX_FLIGHT_TRAIL = 900;
 
 	/**
 	 * A mob's body parts in model pixels (x sideways, y down, z backwards, feet at y = 24). Each part is:
@@ -295,7 +299,7 @@ public final class ParticleSwarm {
 	/** True when anything needs updating each tick. */
 	public boolean busy() {
 		return form != Form.HUMAN || haveForm || !anchorPositions.isEmpty() || !copies.isEmpty() || !trail.isEmpty()
-			|| flightLoss > 0f;
+			|| flightLoss > 0f || !flightTrail.isEmpty();
 	}
 
 	public void reset() {
@@ -305,6 +309,7 @@ public final class ParticleSwarm {
 		flightLoss = 0f;
 		flightExhausted = false;
 		lossStamp = -1;
+		flightTrail.clear();
 		anchorStates.clear();
 		anchorPositions.clear();
 		anchorSolid.clear();
@@ -1059,6 +1064,55 @@ public final class ParticleSwarm {
 		}
 	}
 
+	/** While you fly in survival your pixels are left behind in the air. When you stop, they fly back to you. */
+	private void updateFlightTrail(ClientPlayerEntity p) {
+		boolean flying = form == Form.SWARM && p.getAbilities().flying && !p.isCreative() && !p.isSpectator() && active > 0;
+		if (flying) {
+			for (int k = 0; k < 8; k++) {
+				int i = rng.nextInt(active);
+				flightTrail.add(new double[] {x[i], y[i], z[i], r[i], g[i], b[i], 0, rng.nextInt(80)});
+			}
+			while (flightTrail.size() > MAX_FLIGHT_TRAIL) flightTrail.removeFirst();
+		}
+		double cx = p.getX(), cy = p.getY() + 0.9, cz = p.getZ();
+		java.util.Iterator<double[]> it = flightTrail.iterator();
+		while (it.hasNext()) {
+			double[] t = it.next();
+			t[6]++;
+			if (t[6] > 600) {
+				it.remove();
+				continue;
+			}
+			if (flying) continue;
+			if (t[7] > 0) { // each pixel waits a little, so they come back one after another
+				t[7]--;
+				continue;
+			}
+			t[0] += (cx - t[0]) * 0.15;
+			t[1] += (cy - t[1]) * 0.15;
+			t[2] += (cz - t[2]) * 0.15;
+			double dx = cx - t[0], dy = cy - t[1], dz = cz - t[2];
+			if (dx * dx + dy * dy + dz * dz < 0.25) it.remove();
+		}
+	}
+
+	private void drawFlightTrail(MatrixStack matrices, Vec3d cam) {
+		if (flightTrail.isEmpty()) return;
+		Matrix4f m = matrices.peek().getPositionMatrix();
+		BufferBuilder buf = Tessellator.getInstance().begin(VertexFormat.DrawMode.QUADS, VertexFormats.POSITION_COLOR);
+		for (int k = 0; k < 4; k++) buf.vertex(m, 0f, 0f, 0f).color(0f, 0f, 0f, 1f);
+		for (double[] t : flightTrail) {
+			cube(buf, m, (float) (t[0] - cam.x), (float) (t[1] - cam.y), (float) (t[2] - cam.z), 0.045f,
+				(float) t[3] * light, (float) t[4] * light, (float) t[5] * light);
+		}
+		RenderSystem.setShader(GameRenderer::getPositionColorProgram);
+		RenderSystem.disableCull();
+		RenderSystem.disableBlend();
+		RenderSystem.enableDepthTest();
+		BufferRenderer.drawWithGlobalProgram(buf.end());
+		RenderSystem.enableCull();
+	}
+
 	/** True while this particle has been used up by flying. */
 	private boolean isLost(int i) {
 		return flightLoss > 0f && ((i * 61) % 100) < flightLoss * 100f;
@@ -1066,6 +1120,7 @@ public final class ParticleSwarm {
 
 	public void tick(MinecraftClient mc, ClientPlayerEntity p) {
 		updateFlightLoss(mc, p);
+		updateFlightTrail(p);
 		updateFlight(mc, p);
 		updateTrails(mc, p);
 		if (form == Form.HUMAN && (returning <= 0 || --returning <= 0)) {
@@ -1913,6 +1968,7 @@ public final class ParticleSwarm {
 		drawAnchor(mc, matrices, consumers, cam);
 		drawCopies(matrices, cam);
 		drawTrails(matrices, cam);
+		drawFlightTrail(matrices, cam);
 		if (firstPerson || !haveForm) return;
 		if (!solid()) {
 			drawParticles(matrices, cam, mc.getRenderTickCounter().getTickDelta(false));
