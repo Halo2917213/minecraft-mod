@@ -86,7 +86,8 @@ public final class ParticleSwarm {
 	private static final float DAMP = 0.45f;     // velocity kept each tick
 	private static final float STIFF = 0.32f;    // pull towards target
 	private static final int SETTLE_TICKS = 16;  // time before a disguise turns into the real block
-	private static final int RETURN_TICKS = 12;  // time to gather up before turning human again
+	private static final int RETURN_TICKS = 22;  // length of the ripple before turning human again
+	private static final int APPEAR_TICKS = 22;  // length of the ripple when you first turn into pixels
 	private static final int MELT_DELAY = 30;    // ticks of crouching as a block before you melt into a puddle
 	private static final int GRID = 16;          // particles along one cube edge
 	private static final int CUBE_POINTS = 6 * GRID * GRID;
@@ -116,6 +117,7 @@ public final class ParticleSwarm {
 	private BlockState disguise, sampled;
 	private BlockPos cell;
 	private int settle, returning, retryCooldown;
+	private int appearing;      // ticks left of the ripple after leaving human form
 	private double lastX, lastY, lastZ;
 	private boolean hasLast;
 	private float light = 1f;
@@ -202,6 +204,7 @@ public final class ParticleSwarm {
 		cell = null;
 		settle = 0;
 		returning = 0;
+		appearing = 0;
 		melt = 0f;
 		boatTicks = 0;
 		crouchTicks = 0;
@@ -218,6 +221,7 @@ public final class ParticleSwarm {
 
 	public void setForm(ClientPlayerEntity p, Form next) {
 		if (next == form) return;
+		appearing = form == Form.HUMAN ? APPEAR_TICKS : 0;
 		form = next;
 		disguise = null;
 		cell = null;
@@ -849,6 +853,29 @@ public final class ParticleSwarm {
 			}
 		}
 
+		// switching to or from human: a soft ripple runs over your body
+		boolean leaving = form == Form.HUMAN;
+		if (leaving || appearing > 0) {
+			float t = leaving ? 1f - returning / (float) RETURN_TICKS : 1f - appearing / (float) APPEAR_TICKS;
+			// close to the human end, pixels are a little bigger so they cover the whole body without gaps
+			float solidness = MathHelper.clamp(leaving ? (t - 0.7f) / 0.3f : (0.3f - t) / 0.3f, 0f, 1f);
+			for (int i = 0; i < n; i++) {
+				double high = MathHelper.clamp((ty[i] - py) / 2.0, 0.0, 1.0);
+				double order = leaving ? 1.0 - high : high; // upwards when appearing, downwards when leaving
+				double local = MathHelper.clamp(t * 1.7 - order * 0.7, 0.0, 1.0);
+				double wave = Math.sin(Math.PI * local);
+				wave *= wave; // eases in and out
+				double dirX = tx[i] - px, dirZ = tz[i] - pz;
+				double ang = Math.atan2(dirZ, dirX) + wave * 0.9; // a slight twirl
+				double rad = Math.sqrt(dirX * dirX + dirZ * dirZ) + wave * (0.16 + ((i * 0.618034) % 1.0) * 0.1);
+				tx[i] = px + Math.cos(ang) * rad;
+				tz[i] = pz + Math.sin(ang) * rad;
+				ty[i] += wave * 0.08;
+				tsz[i] = (float) MathHelper.lerp((double) solidness, tsz[i] * (1.0 - 0.25 * wave), 1.15);
+			}
+			if (appearing > 0) appearing--;
+		}
+
 		// crouch in Block form (G) to melt into a puddle; let go to rebuild. Swarm form never melts.
 		boolean blockForm = eff == Form.CUBE;
 		if (blockForm && p.isSneaking() && p.isOnGround()) melt = Math.min(1f, melt + 0.04f);
@@ -902,7 +929,7 @@ public final class ParticleSwarm {
 
 		if (slamTimer > 0) slamTimer--;
 		float stiff = slamTimer > 0 ? STIFF * 0.7f : STIFF;
-		float jitter = boat ? 0.003f : eff == Form.SWARM ? 0.014f : eff == Form.CUBE ? 0.006f : 0f;
+		float jitter = appearing > 0 || form == Form.HUMAN ? 0f : boat ? 0.003f : eff == Form.SWARM ? 0.014f : eff == Form.CUBE ? 0.006f : 0f;
 
 		for (int i = 0; i < n; i++) {
 			ox[i] = x[i]; oy[i] = y[i]; oz[i] = z[i];
