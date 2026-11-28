@@ -1,7 +1,6 @@
 package com.example.particleform;
 
 import com.mojang.blaze3d.systems.RenderSystem;
-import net.minecraft.block.Block;
 import net.minecraft.block.BlockState;
 import net.minecraft.block.Blocks;
 import net.minecraft.client.MinecraftClient;
@@ -9,7 +8,10 @@ import net.minecraft.client.network.ClientPlayerEntity;
 import net.minecraft.client.render.BufferBuilder;
 import net.minecraft.client.render.BufferRenderer;
 import net.minecraft.client.render.GameRenderer;
+import net.minecraft.client.render.RenderLayer;
+import net.minecraft.client.render.RenderLayers;
 import net.minecraft.client.render.Tessellator;
+import net.minecraft.client.render.VertexConsumerProvider;
 import net.minecraft.client.render.VertexFormat;
 import net.minecraft.client.render.VertexFormats;
 import net.minecraft.client.util.SkinTextures;
@@ -24,169 +26,289 @@ import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
 import org.joml.Matrix4f;
 
-/** A swarm of cube "particles" that chases target points on your body (or a cube) with spring physics. */
+/** A swarm of cube "particles" that morphs between your body, a skin-coloured cube and a real block. */
 public final class ParticleSwarm {
+	public enum Form {
+		HUMAN("Human form"), SWARM("Swarm form"), CUBE("Cube form"), DISGUISE("Disguised");
+
+		final String label;
+		Form(String label) { this.label = label; }
+		Form next() { return values()[(ordinal() + 1) % values().length]; }
+	}
+
 	// ---- tuning ----
 	private static final int MAX = Template.CAP;
-	private static final float DAMP = 0.35f;    // velocity kept each tick
-	private static final float STIFF = 0.55f;   // pull towards target
-	private static final float FOLLOW = 0.8f;   // how much of the player's own movement is inherited
-	private static final float JITTER = 0.012f; // shimmer
-	private static final float SIZE_MUL = 0.9f; // <1 leaves tiny gaps between voxels
+	private static final float DAMP = 0.45f;     // velocity kept each tick
+	private static final float STIFF = 0.32f;    // pull towards target
+	private static final int SETTLE_TICKS = 16;  // time before a disguise turns into the real block
+	private static final int RETURN_TICKS = 12;  // time to gather up before turning human again
+	private static final int GRID = 16;          // particles along one cube edge
+	private static final int CUBE_POINTS = 6 * GRID * GRID;
 
 	private final double[] x = new double[MAX], y = new double[MAX], z = new double[MAX];
 	private final double[] ox = new double[MAX], oy = new double[MAX], oz = new double[MAX];
 	private final double[] tx = new double[MAX], ty = new double[MAX], tz = new double[MAX];
 	private final float[] vx = new float[MAX], vy = new float[MAX], vz = new float[MAX];
 	private final float[] r = new float[MAX], g = new float[MAX], b = new float[MAX];
-	private final float[] tr = new float[MAX], tg = new float[MAX], tb = new float[MAX];
 	private final float[] sz = new float[MAX], tsz = new float[MAX];
 
+	private final java.util.Random rng = new java.util.Random();
+	/** Surface points of a one-block cube (pixel units, centred), ordered bottom to top. */
+	private final float[][] cubePoints = makeCubePoints();
+
+	private Form form = Form.HUMAN;
 	private int active;
 	private boolean haveForm;
-	private Template body, cube;
+	private Template body, block;
+	private int[] bodyOrder, blockOrder;
 	private Identifier bodySkin;
 	private boolean bodySlim;
-	private Block cubeBlock, announced;
-	private int retryCooldown;
+	private BlockState disguise, sampled;
+	private BlockPos cell;
+	private int settle, returning, retryCooldown;
 	private double lastX, lastY, lastZ;
 	private boolean hasLast;
 	private float light = 1f;
-	private final java.util.Random rng = new java.util.Random();
 
-	/** True once a form is ready, so the normal player model is only hidden when particles are showing. */
+	/** True while particles (or a disguise) are showing, so the normal player model should be hidden. */
 	public boolean hasForm() {
 		return haveForm;
 	}
 
+	/** True when anything needs updating each tick. */
+	public boolean busy() {
+		return form != Form.HUMAN || haveForm;
+	}
+
 	public void reset() {
+		form = Form.HUMAN;
+		clear();
+	}
+
+	private void clear() {
 		active = 0;
 		haveForm = false;
 		hasLast = false;
-		announced = null;
+		disguise = null;
+		cell = null;
+		settle = 0;
+		returning = 0;
+	}
+
+	public void nextForm(ClientPlayerEntity p) {
+		setForm(p, form.next());
+	}
+
+	public void setForm(ClientPlayerEntity p, Form next) {
+		if (next == form) return;
+		form = next;
+		disguise = null;
+		cell = null;
+		settle = 0;
+		returning = next == Form.HUMAN && haveForm ? RETURN_TICKS : 0;
+		// the disguise message is sent once the block is known
+		if (next != Form.DISGUISE) p.sendMessage(Text.literal(next.label), true);
 	}
 
 	// ------------------------------------------------------------------ tick
 
-	public void tick(MinecraftClient mc, ClientPlayerEntity p, ParticleFormClient.Mode mode) {
-		BlockState held = heldBlock(mc, p);
-		boolean wantCube = switch (mode) {
-			case AUTO -> held != null;
-			case BODY -> false;
-			case CUBE -> true;
-		};
-
-		Template tpl = null;
-		if (wantCube) {
-			BlockState st = held != null ? held : Blocks.GRASS_BLOCK.getDefaultState();
-			if (cube == null || st.getBlock() != cubeBlock) {
-				cubeBlock = st.getBlock();
-				try {
-					cube = BlockSampler.sample(mc, st, p.getBlockPos());
-				} catch (Exception e) {
-					ParticleFormClient.LOGGER.warn("Could not sample block {}", cubeBlock, e);
-					cube = null;
-				}
-			}
-			tpl = cube;
-			if (tpl != null && announced != cubeBlock) {
-				announced = cubeBlock;
-				p.sendMessage(Text.literal("Disguised: ").append(cubeBlock.getName()), true);
-			}
+	public void tick(MinecraftClient mc, ClientPlayerEntity p) {
+		if (form == Form.HUMAN && (returning <= 0 || --returning <= 0)) {
+			clear();
+			return;
 		}
-		if (tpl == null) {
-			wantCube = false;
-			announced = null;
-			SkinTextures skin = p.getSkinTextures();
-			Identifier id = skin.texture();
-			boolean slim = skin.model() == SkinTextures.Model.SLIM;
-			if (body == null || !id.equals(bodySkin) || slim != bodySlim) {
-				if (retryCooldown > 0) {
-					retryCooldown--;
-				} else {
-					Template t = null;
-					try {
-						t = SkinSampler.sample(id, slim);
-					} catch (Exception e) {
-						ParticleFormClient.LOGGER.warn("Could not sample skin", e);
-					}
-					if (t != null) {
-						body = t;
-						bodySkin = id;
-						bodySlim = slim;
-					} else {
-						retryCooldown = 40;
-					}
-				}
-			}
-			tpl = body;
-		}
-		if (tpl == null) {
+		updateBody(p);
+		if (body == null) {
 			haveForm = false;
 			return;
 		}
-		haveForm = true;
 
-		int n = Math.min(tpl.count, MAX);
 		double px = p.getX(), py = p.getY(), pz = p.getZ();
+		int n = Math.min(body.count, MAX);
 
-		if (wantCube) {
+		if (form == Form.DISGUISE) {
+			updateDisguise(mc, p);
+		}
+		boolean disguised = form == Form.DISGUISE && block != null && disguise != null;
+
+		if (disguised) {
+			BlockPos now = BlockPos.ofFloored(px, py + 0.5, pz);
+			if (!now.equals(cell)) {
+				cell = now;
+				settle = 0;
+			} else if (settle < SETTLE_TICKS) {
+				settle++;
+			}
 			for (int i = 0; i < n; i++) {
-				tx[i] = px + tpl.x[i] / 16.0;
-				ty[i] = py + 0.5 + tpl.y[i] / 16.0;
-				tz[i] = pz + tpl.z[i] / 16.0;
+				int j = blockOrder[(int) ((long) i * block.count / n)];
+				tx[i] = cell.getX() + 0.5 + block.x[j] / 16.0;
+				ty[i] = cell.getY() + 0.5 + block.y[j] / 16.0;
+				tz[i] = cell.getZ() + 0.5 + block.z[j] / 16.0;
+				tsz[i] = 1.05f;
+			}
+		} else if (form == Form.CUBE || form == Form.DISGUISE) {
+			for (int i = 0; i < n; i++) {
+				float[] c = cubePoints[(int) ((long) i * CUBE_POINTS / n)];
+				tx[i] = px + c[0] / 16.0;
+				ty[i] = py + 0.5 + c[1] / 16.0;
+				tz[i] = pz + c[2] / 16.0;
+				tsz[i] = 1f;
 			}
 		} else {
-			bodyTargets(tpl, p, n);
+			bodyTargets(body, p, n);
+			for (int i = 0; i < n; i++) tsz[i] = body.size[bodyOrder[i]] * 0.95f;
 		}
-		for (int i = 0; i < n; i++) {
-			tr[i] = tpl.r[i];
-			tg[i] = tpl.g[i];
-			tb[i] = tpl.b[i];
-			tsz[i] = tpl.size[i];
-		}
-		// particles beyond the new form shrink away
-		for (int i = n; i < active; i++) {
-			tx[i] = px;
-			ty[i] = py + 0.9;
-			tz[i] = pz;
-			tsz[i] = 0f;
-		}
-		// brand-new particles burst out of the player
-		for (int i = active; i < n; i++) {
-			x[i] = ox[i] = px + (rng.nextDouble() - .5) * .3;
-			y[i] = oy[i] = py + 0.9 + (rng.nextDouble() - .5) * .6;
-			z[i] = oz[i] = pz + (rng.nextDouble() - .5) * .3;
-			vx[i] = (rng.nextFloat() - .5f) * .5f;
-			vy[i] = (rng.nextFloat() - .2f) * .4f;
-			vz[i] = (rng.nextFloat() - .5f) * .5f;
-			r[i] = tr[i];
-			g[i] = tg[i];
-			b[i] = tb[i];
-			sz[i] = 0f;
-		}
-		active = Math.max(active, n);
 
-		double dx = hasLast ? px - lastX : 0, dy = hasLast ? py - lastY : 0, dz = hasLast ? pz - lastZ : 0;
+		// new particles start exactly on your body
+		if (active < n) {
+			double[] sx = tx.clone(), sy = ty.clone(), sz2 = tz.clone();
+			bodyTargets(body, p, n);
+			for (int i = active; i < n; i++) {
+				int k = bodyOrder[i];
+				x[i] = ox[i] = tx[i];
+				y[i] = oy[i] = ty[i];
+				z[i] = oz[i] = tz[i];
+				vx[i] = (rng.nextFloat() - .5f) * .08f;
+				vy[i] = (rng.nextFloat() - .5f) * .08f;
+				vz[i] = (rng.nextFloat() - .5f) * .08f;
+				r[i] = body.r[k];
+				g[i] = body.g[k];
+				b[i] = body.b[k];
+				sz[i] = body.size[k] * 0.95f;
+			}
+			System.arraycopy(sx, 0, tx, 0, n);
+			System.arraycopy(sy, 0, ty, 0, n);
+			System.arraycopy(sz2, 0, tz, 0, n);
+		}
+		active = n;
+		haveForm = true;
+
+		// carry particles along with you, except when they are locked to the block grid
+		double dx = 0, dy = 0, dz = 0;
+		if (hasLast && !disguised) {
+			dx = px - lastX;
+			dy = py - lastY;
+			dz = pz - lastZ;
+		}
 		lastX = px; lastY = py; lastZ = pz; hasLast = true;
 
-		for (int i = 0; i < active; i++) {
+		float jitter = form == Form.SWARM ? 0.014f : form == Form.CUBE ? 0.006f : 0f;
+
+		for (int i = 0; i < n; i++) {
 			ox[i] = x[i]; oy[i] = y[i]; oz[i] = z[i];
-			x[i] += dx * FOLLOW; y[i] += dy * FOLLOW; z[i] += dz * FOLLOW;
-			vx[i] = vx[i] * DAMP + (float) (tx[i] - x[i]) * STIFF + (rng.nextFloat() - .5f) * JITTER;
-			vy[i] = vy[i] * DAMP + (float) (ty[i] - y[i]) * STIFF + (rng.nextFloat() - .5f) * JITTER;
-			vz[i] = vz[i] * DAMP + (float) (tz[i] - z[i]) * STIFF + (rng.nextFloat() - .5f) * JITTER;
+			x[i] += dx; y[i] += dy; z[i] += dz;
+			vx[i] = vx[i] * DAMP + (float) (tx[i] - x[i]) * STIFF + (rng.nextFloat() - .5f) * jitter;
+			vy[i] = vy[i] * DAMP + (float) (ty[i] - y[i]) * STIFF + (rng.nextFloat() - .5f) * jitter;
+			vz[i] = vz[i] * DAMP + (float) (tz[i] - z[i]) * STIFF + (rng.nextFloat() - .5f) * jitter;
 			x[i] += vx[i]; y[i] += vy[i]; z[i] += vz[i];
-			r[i] += (tr[i] - r[i]) * .25f;
-			g[i] += (tg[i] - g[i]) * .25f;
-			b[i] += (tb[i] - b[i]) * .25f;
+
+			// colour: your skin, except a disguise takes the block's colours
+			float cr, cg, cb;
+			if (disguised) {
+				int j = blockOrder[(int) ((long) i * block.count / n)];
+				cr = block.r[j]; cg = block.g[j]; cb = block.b[j];
+			} else {
+				int rank = i;
+				if (form == Form.CUBE) {
+					// particles sharing a cube point share a colour, which stops flickering
+					int point = (int) ((long) i * CUBE_POINTS / n);
+					rank = (int) ((long) point * n / CUBE_POINTS);
+				}
+				int k = bodyOrder[rank];
+				cr = body.r[k]; cg = body.g[k]; cb = body.b[k];
+			}
+			r[i] += (cr - r[i]) * .22f;
+			g[i] += (cg - g[i]) * .22f;
+			b[i] += (cb - b[i]) * .22f;
 			sz[i] += (tsz[i] - sz[i]) * .3f;
 		}
-		while (active > n && sz[active - 1] < 0.02f) active--;
 
 		// match world lighting a little
 		int lvl = mc.world.getLightLevel(BlockPos.ofFloored(px, p.getEyeY(), pz));
 		light += ((0.35f + 0.65f * lvl / 15f) - light) * 0.2f;
+	}
+
+	private void updateBody(ClientPlayerEntity p) {
+		SkinTextures skin = p.getSkinTextures();
+		Identifier id = skin.texture();
+		boolean slim = skin.model() == SkinTextures.Model.SLIM;
+		if (body != null && id.equals(bodySkin) && slim == bodySlim) return;
+		if (retryCooldown > 0) {
+			retryCooldown--;
+			return;
+		}
+		Template t = null;
+		try {
+			t = SkinSampler.sample(id, slim);
+		} catch (Exception e) {
+			ParticleFormClient.LOGGER.warn("Could not sample skin", e);
+		}
+		if (t != null) {
+			body = t;
+			bodyOrder = heightOrder(t);
+			bodySkin = id;
+			bodySlim = slim;
+		} else {
+			retryCooldown = 40;
+		}
+	}
+
+	/** Picks the held full block, otherwise the ground under your feet. */
+	private void updateDisguise(MinecraftClient mc, ClientPlayerEntity p) {
+		BlockState next = heldBlock(mc, p);
+		if (next == null && (p.isOnGround() || disguise == null)) {
+			BlockPos under = BlockPos.ofFloored(p.getX(), p.getY() - 0.2, p.getZ());
+			BlockState ground = mc.world.getBlockState(under);
+			if (ground.isFullCube(mc.world, under)) next = ground;
+		}
+		if (next == null) next = disguise != null ? disguise : Blocks.GRASS_BLOCK.getDefaultState();
+		if (next.equals(disguise)) return;
+
+		if (block == null || !next.equals(sampled)) {
+			try {
+				block = BlockSampler.sample(mc, next, p.getBlockPos());
+				blockOrder = heightOrder(block);
+				sampled = next;
+			} catch (Exception e) {
+				ParticleFormClient.LOGGER.warn("Could not sample block {}", next.getBlock(), e);
+				block = null;
+				return;
+			}
+		}
+		if (disguise == null || next.getBlock() != disguise.getBlock()) {
+			p.sendMessage(Text.literal("Disguised: ").append(next.getBlock().getName()), true);
+		}
+		disguise = next;
+		settle = 0;
+	}
+
+	/** Particle indices sorted bottom to top (random within a height), so shapes morph smoothly. */
+	private int[] heightOrder(Template t) {
+		java.util.List<Integer> list = new java.util.ArrayList<>(t.count);
+		for (int i = 0; i < t.count; i++) list.add(i);
+		java.util.Collections.shuffle(list, rng);
+		list.sort((a, c) -> Float.compare(t.y[a], t.y[c]));
+		int[] out = new int[t.count];
+		for (int i = 0; i < out.length; i++) out[i] = list.get(i);
+		return out;
+	}
+
+	private float[][] makeCubePoints() {
+		java.util.List<float[]> list = new java.util.ArrayList<>(CUBE_POINTS);
+		for (int j = 0; j < GRID; j++) {
+			for (int i = 0; i < GRID; i++) {
+				float a = i + .5f - 8f, c = j + .5f - 8f;
+				list.add(new float[] {a, 8f, c});
+				list.add(new float[] {a, -8f, c});
+				list.add(new float[] {a, c, 8f});
+				list.add(new float[] {a, c, -8f});
+				list.add(new float[] {8f, c, a});
+				list.add(new float[] {-8f, c, a});
+			}
+		}
+		java.util.Collections.shuffle(list, rng);
+		list.sort((a, c) -> Float.compare(a[1], c[1]));
+		return list.toArray(new float[0][]);
 	}
 
 	private static BlockState heldBlock(MinecraftClient mc, ClientPlayerEntity p) {
@@ -228,8 +350,9 @@ public final class ParticleSwarm {
 
 		double px = p.getX(), py = p.getY(), pz = p.getZ();
 		for (int i = 0; i < n; i++) {
-			float lx = t.x[i], ly = t.y[i], lz = t.z[i];
-			int part = t.part[i];
+			int k = bodyOrder[i];
+			float lx = t.x[k], ly = t.y[k], lz = t.z[k];
+			int part = t.part[k];
 
 			if (part >= Template.R_ARM) { // limb swing about shoulder / hip
 				float pivY = part <= Template.L_ARM ? 22f : 12f;
@@ -255,8 +378,26 @@ public final class ParticleSwarm {
 
 	// ---------------------------------------------------------------- render
 
+	private boolean solid() {
+		return form == Form.DISGUISE && disguise != null && cell != null && settle >= SETTLE_TICKS;
+	}
+
+	/** Once the particles have settled, draws the real block so the disguise blends into the world. */
+	public void renderBlock(MinecraftClient mc, MatrixStack matrices, VertexConsumerProvider consumers,
+			Vec3d cam, boolean firstPerson) {
+		if (!solid() || firstPerson || mc.world == null) return;
+		RenderLayer layer = RenderLayers.getMovingBlockLayer(disguise);
+		matrices.push();
+		matrices.translate(cell.getX() - cam.x, cell.getY() - cam.y, cell.getZ() - cam.z);
+		mc.getBlockRenderManager().renderBlock(disguise, cell, mc.world, matrices,
+			consumers.getBuffer(layer), false, net.minecraft.util.math.random.Random.create(42L));
+		matrices.pop();
+		if (consumers instanceof VertexConsumerProvider.Immediate immediate) immediate.draw(layer);
+	}
+
 	public void render(MatrixStack matrices, Vec3d cam, float delta, boolean firstPerson) {
-		if (active == 0) return;
+		if (active == 0 || solid()) return;
+		if (firstPerson && form == Form.DISGUISE) return;
 		Matrix4f m = matrices.peek().getPositionMatrix();
 		BufferBuilder buf = Tessellator.getInstance().begin(VertexFormat.DrawMode.QUADS, VertexFormats.POSITION_COLOR);
 
@@ -268,9 +409,9 @@ public final class ParticleSwarm {
 			float cx = (float) (ox[i] + (x[i] - ox[i]) * delta - cam.x);
 			float cy = (float) (oy[i] + (y[i] - oy[i]) * delta - cam.y);
 			float cz = (float) (oz[i] + (z[i] - oz[i]) * delta - cam.z);
-			if (firstPerson && cx * cx + cy * cy + cz * cz < 0.2f) continue;
+			if (firstPerson && cx * cx + cy * cy + cz * cz < 0.6f) continue;
 
-			float h = sz[i] * (1f / 16f) * 0.5f * SIZE_MUL;
+			float h = sz[i] * (1f / 16f) * 0.5f;
 			float cr = r[i] * light, cg = g[i] * light, cb = b[i] * light;
 
 			// only the faces turned towards the camera
