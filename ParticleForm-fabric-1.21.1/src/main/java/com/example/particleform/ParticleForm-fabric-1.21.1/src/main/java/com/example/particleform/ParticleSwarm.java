@@ -1,5 +1,4 @@
 
-
 package com.example.particleform;
 
 import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
@@ -175,6 +174,7 @@ public final class ParticleSwarm {
 	private int mimicTicks;              // ticks left of that wrapping before you take its shape
 	private float mimicW, mimicH;        // the mob's size
 	private final float[] mimicR = new float[MAX], mimicG = new float[MAX], mimicB = new float[MAX];
+	private boolean mimicGeneric;        // a guessed shape built from the mob's size, with colours from all of its texture
 	private MobModel mimicModel;         // mobs I know the shape of get that shape; other mobs get a box
 	private boolean mWas;
 
@@ -266,6 +266,42 @@ public final class ParticleSwarm {
 		{-4, 12, -2, 0, 24, 2, 0, 16, 4, 12, 4, 1, 12, 0, 0},
 		{0, 12, -2, 4, 24, 2, 0, 16, 4, 12, 4, -1, 12, 0, 0}
 	});
+
+	private static double[] box(double x0, double y0, double z0, double x1, double y1, double z1,
+			double swing, double pivotY, double pivotZ) {
+		return new double[] {x0, y0, z0, x1, y1, z1, 0, 0, 1, 1, 1, swing, pivotY, pivotZ, 0};
+	}
+
+	/** A guessed shape for any other mob, from its size: an animal on four legs, or an upright mob with two. */
+	private static MobModel genericModel(double width, double height) {
+		double W = Math.max(2.0, width * 16), H = Math.max(3.0, height * 16);
+		java.util.List<double[]> parts = new java.util.ArrayList<>();
+		if (H / W > 1.7) { // upright: head, body, arms and legs
+			double legH = 0.45 * H, bodyH = 0.35 * H, headH = 0.2 * H;
+			double bw = W * 0.8, bd = Math.max(2.0, W * 0.5), hs = Math.min(headH * 1.1, W);
+			double top = 24 - H, armW = Math.max(1.5, W * 0.18);
+			parts.add(box(-hs / 2, top, -hs / 2, hs / 2, top + headH, hs / 2, 0, 0, 0));
+			parts.add(box(-bw / 2, top + headH, -bd / 2, bw / 2, top + headH + bodyH, bd / 2, 0, 0, 0));
+			parts.add(box(-bw / 2 - armW, top + headH, -bd / 2, -bw / 2, top + headH + bodyH, bd / 2, -1, top + headH, 0));
+			parts.add(box(bw / 2, top + headH, -bd / 2, bw / 2 + armW, top + headH + bodyH, bd / 2, 1, top + headH, 0));
+			parts.add(box(-bw / 2, 24 - legH, -bd / 2, 0, 24, bd / 2, 1, 24 - legH, 0));
+			parts.add(box(0, 24 - legH, -bd / 2, bw / 2, 24, bd / 2, -1, 24 - legH, 0));
+		} else { // an animal on four legs, with a head at the front and a tail
+			double legH = 0.4 * H, bodyH = 0.4 * H;
+			double bw = W * 0.75, bl = W * 1.6, legW = Math.max(1.5, W * 0.22);
+			double bodyTop = 24 - legH - bodyH, bodyBottom = 24 - legH;
+			double hs = Math.max(2.0, 0.5 * Math.min(W, H));
+			parts.add(box(-bw / 2, bodyTop, -bl / 2, bw / 2, bodyBottom, bl / 2, 0, 0, 0));
+			parts.add(box(-hs / 2, 24 - H, -bl / 2 - hs * 0.8, hs / 2, 24 - H + hs, -bl / 2 + hs * 0.2, 0, 0, 0));
+			parts.add(box(-W * 0.12, bodyTop, bl / 2, W * 0.12, bodyTop + bodyH * 0.5, bl / 2 + W * 0.7, 0, 0, 0));
+			double frontZ = -bl / 2 + legW / 2, backZ = bl / 2 - legW / 2;
+			parts.add(box(-bw / 2, bodyBottom, bl / 2 - legW, -bw / 2 + legW, 24, bl / 2, 1, bodyBottom, backZ));
+			parts.add(box(bw / 2 - legW, bodyBottom, bl / 2 - legW, bw / 2, 24, bl / 2, -1, bodyBottom, backZ));
+			parts.add(box(-bw / 2, bodyBottom, -bl / 2, -bw / 2 + legW, 24, -bl / 2 + legW, -1, bodyBottom, frontZ));
+			parts.add(box(bw / 2 - legW, bodyBottom, -bl / 2, bw / 2, 24, -bl / 2 + legW, 1, bodyBottom, frontZ));
+		}
+		return new MobModel(parts.toArray(new double[0][]));
+	}
 
 	private static MobModel modelFor(EntityType<?> type) {
 		if (type == EntityType.PIG) return PIG;
@@ -886,8 +922,10 @@ public final class ParticleSwarm {
 			}
 		}
 		mimicModel = modelFor(e.getType());
+		mimicGeneric = mimicModel == null;
+		if (mimicGeneric) mimicModel = genericModel(e.getWidth(), e.getHeight());
 		for (int i = 0; i < MAX; i++) {
-			if (mimicModel != null && img != null) {
+			if (!mimicGeneric && img != null) {
 				// each part of the mob takes colours from its own area of the texture
 				double[] q = mimicModel.parts[mimicModel.part(i)];
 				int u0 = (int) q[6], v0 = (int) q[7];
