@@ -1301,7 +1301,8 @@ public final class ParticleSwarm {
 		matrices.push();
 		pose.getTransformation().getTransformation(mode).apply(leftHanded, matrices);
 		matrices.translate(-0.5f, -0.5f, -0.5f);
-		itemPixels(pixelBuffer(mc, consumers), matrices.peek(), model, lm);
+		itemPixels(pixelBuffer(mc, consumers), matrices.peek(), model, lm,
+			!(stack.getItem() instanceof RangedWeaponItem));
 		matrices.pop();
 		return true;
 	}
@@ -1313,16 +1314,25 @@ public final class ParticleSwarm {
 	}
 
 	/** One small cube for every solid pixel of the item's picture, in a 1 x 1 square. */
-	private static void itemPixels(VertexConsumer buf, MatrixStack.Entry entry, BakedModel model, int lm) {
+	private static void itemPixels(VertexConsumer buf, MatrixStack.Entry entry, BakedModel model, int lm,
+			boolean moving) {
 		SpriteContents contents = model.getParticleSprite().getContents();
 		NativeImage img = ((SpriteContentsAccessor) (Object) contents).particleform$getImage();
 		int w = contents.getWidth(), h = contents.getHeight();
 		float half = 0.5f / w * 0.85f;
+		// weapon pixels drift a little, like your body pixels. Bows and crossbows stay still.
+		MinecraftClient mc = MinecraftClient.getInstance();
+		float drift = moving && mc.world != null ? 0.28f / w : 0f;
+		float time = mc.world == null ? 0f : mc.world.getTime() % 24000L + mc.getRenderTickCounter().getTickDelta(false);
 		for (int j = 0; j < h; j++) {
 			for (int i = 0; i < w; i++) {
 				int c = img.getColor(i, j); // ABGR, first animation frame
 				if ((c >>> 24) < 16) continue;
-				litCube(buf, entry, (i + .5f) / w, 1f - (j + .5f) / h, 0.5f, half,
+				float phase = i * 2.4f + j * 4.1f; // every pixel moves at its own point in the cycle
+				float mx = drift * MathHelper.sin(time * 0.35f + phase);
+				float my = drift * MathHelper.sin(time * 0.29f + phase * 1.7f);
+				float mz = drift * 1.4f * MathHelper.sin(time * 0.41f + phase * 2.3f);
+				litCube(buf, entry, (i + .5f) / w + mx, 1f - (j + .5f) / h + my, 0.5f + mz, half,
 					(c & 255) / 255f, ((c >> 8) & 255) / 255f, ((c >> 16) & 255) / 255f, lm);
 			}
 		}
@@ -1363,7 +1373,8 @@ public final class ParticleSwarm {
 		matrices.scale(size, size, size);
 		matrices.translate(-grip, -grip, -0.5f);
 		int lm = WorldRenderer.getLightmapCoordinates(mc.world, BlockPos.ofFloored(p.getEyePos()));
-		itemPixels(pixelBuffer(mc, consumers), matrices.peek(), model, lm);
+		itemPixels(pixelBuffer(mc, consumers), matrices.peek(), model, lm,
+			!(stack.getItem() instanceof RangedWeaponItem));
 		matrices.pop();
 		if (consumers instanceof VertexConsumerProvider.Immediate immediate) {
 			immediate.draw(RenderLayer.getEntityCutoutNoCull(WHITE_ID));
