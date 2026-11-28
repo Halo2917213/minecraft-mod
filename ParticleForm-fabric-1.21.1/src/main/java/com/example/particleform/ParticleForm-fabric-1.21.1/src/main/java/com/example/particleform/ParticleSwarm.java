@@ -53,6 +53,8 @@ import net.minecraft.entity.attribute.EntityAttributeInstance;
 import net.minecraft.entity.attribute.EntityAttributeModifier;
 import net.minecraft.entity.attribute.EntityAttributes;
 import net.minecraft.entity.mob.MobEntity;
+import net.minecraft.entity.passive.SheepEntity;
+import net.fabricmc.fabric.api.entity.event.v1.ServerLivingEntityEvents;
 import net.minecraft.item.ArmorMaterial;
 import net.minecraft.item.ArmorItem;
 import net.minecraft.item.BlockItem;
@@ -187,6 +189,9 @@ public final class ParticleSwarm {
 	private boolean mimicGeneric;        // a guessed shape built from the mob's size, with colours from all of its texture
 	private MobModel mimicModel;         // mobs I know the shape of get that shape; other mobs get a box
 	private boolean mWas;
+	private boolean wantBaby;            // U: the next mob you copy comes out as a baby
+	private boolean uWas;
+	private boolean mimicBaby;           // the mob you are now is a baby
 
 	// ---- survival flight: 15 seconds of flight uses up your pixels, 5 seconds brings them back ----
 	private static final int FLIGHT_TICKS = 300;
@@ -331,8 +336,21 @@ public final class ParticleSwarm {
 	private boolean wasGround = true;    // for the ground slam
 	private float airMin;                // fastest fall speed since you left the ground
 
+	/** Set while you are a block or a mob: mobs near you give up on you and cannot hurt you. Null otherwise. */
+	public static volatile java.util.UUID calmPlayer;
+	private static boolean calmRegistered;
+	private static final Identifier WOOL_TEX = Identifier.of("minecraft", "textures/entity/sheep/sheep_fur.png");
+
 	public ParticleSwarm() {
 		instance = this;
+		if (!calmRegistered) {
+			calmRegistered = true;
+			// single player: damage from mobs is ignored while you are a block or a mob
+			ServerLivingEntityEvents.ALLOW_DAMAGE.register((entity, source, amount) -> {
+				java.util.UUID calm = calmPlayer;
+				return !(calm != null && entity.getUuid().equals(calm) && source.getAttacker() instanceof MobEntity);
+			});
+		}
 		HudRenderCallback.EVENT.register((context, tickCounter) -> drawBlockBorder(context));
 	}
 
@@ -365,6 +383,7 @@ public final class ParticleSwarm {
 		if (blockHitbox && mc.player != null) updateHitbox(mc, mc.player, false);
 		else blockHitbox = false;
 		releasePossession();
+		calmPlayer = null;
 		clear();
 	}
 
@@ -906,7 +925,8 @@ public final class ParticleSwarm {
 			return;
 		}
 		startMimic(mc, best);
-		p.sendMessage(Text.literal("Turning into: ").append(best.getName()).append(Text.literal(" (M turns back)")), true);
+		String babyNote = mimicBaby ? " (baby)" : wantBaby ? " (no baby form, so a grown-up)" : "";
+		p.sendMessage(Text.literal("Turning into: ").append(best.getName()).append(Text.literal(babyNote + " (M turns back)")), true);
 	}
 
 	/** Reads the mob's own texture so your pixels get its colours, and remembers its size. */
@@ -930,6 +950,14 @@ public final class ParticleSwarm {
 		} catch (Exception ex) {
 			ParticleFormClient.LOGGER.warn("Could not make a copy of {}", e.getType(), ex);
 		}
+		// baby form: when U is on, or when the mob you copy is a baby itself
+		mimicBaby = false;
+		if ((wantBaby || (e instanceof MobEntity real && real.isBaby())) && mimicEntity instanceof MobEntity spare) {
+			spare.setBaby(true);
+			spare.calculateDimensions();
+			mimicBaby = spare.isBaby();
+		}
+		final Entity dimSrc = mimicEntity != null ? mimicEntity : e;
 		int total = 0;
 		float[] pr = new float[0], pg = new float[0], pb = new float[0];
 		if (img != null) {
@@ -948,7 +976,7 @@ public final class ParticleSwarm {
 		}
 		mimicModel = modelFor(e.getType());
 		mimicGeneric = mimicModel == null;
-		if (mimicGeneric) mimicModel = genericModel(e.getWidth(), e.getHeight());
+		if (mimicGeneric) mimicModel = genericModel(dimSrc.getWidth(), dimSrc.getHeight());
 		for (int i = 0; i < MAX; i++) {
 			if (!mimicGeneric && img != null) {
 				// each part of the mob takes colours from its own area of the texture
@@ -972,8 +1000,8 @@ public final class ParticleSwarm {
 				mimicR[i] = mimicG[i] = mimicB[i] = 0.6f;
 			}
 		}
-		mimicW = e.getWidth();
-		mimicH = e.getHeight();
+		mimicW = dimSrc.getWidth();
+		mimicH = dimSrc.getHeight();
 		mimicId = e.getId();
 		mimicTicks = 24;
 		mimicActive = true;
@@ -984,6 +1012,7 @@ public final class ParticleSwarm {
 		mimicEntity = null;
 		mimicType = null;
 		mimicActive = false;
+		mimicBaby = false;
 		mimicId = -1;
 		mimicTicks = 0;
 	}
@@ -1050,6 +1079,43 @@ public final class ParticleSwarm {
 		});
 	}
 
+	/** U: switch baby mode. It changes the mob you are right now, or the next one you copy with M. */
+	private void babyKey(MinecraftClient mc, ClientPlayerEntity p) {
+		boolean down = mc.currentScreen == null && InputUtil.isKeyPressed(mc.getWindow().getHandle(), GLFW.GLFW_KEY_U);
+		boolean pressed = down && !uWas;
+		uWas = down;
+		if (!pressed) return;
+		wantBaby = !wantBaby;
+		if (mimicActive && mimicEntity instanceof MobEntity spare) {
+			spare.setBaby(wantBaby);
+			spare.calculateDimensions();
+			mimicBaby = spare.isBaby();
+			mimicW = spare.getWidth();
+			mimicH = spare.getHeight();
+			p.sendMessage(Text.literal(wantBaby ? (mimicBaby ? "Baby form" : "This mob has no baby form") : "Grown-up form"), true);
+			return;
+		}
+		p.sendMessage(Text.literal("Baby mode: " + (wantBaby ? "ON" : "OFF") + " (used by the next mob you copy with M)"), true);
+	}
+
+	/** While you are a block or a mob, nearby mobs lose interest in you. Single player only. */
+	private void calmMobs(MinecraftClient mc, ClientPlayerEntity p) {
+		boolean calm = mimicActive || eff == Form.DISGUISE || eff == Form.CUBE;
+		calmPlayer = calm ? p.getUuid() : null;
+		if (!calm) return;
+		MinecraftServer server = mc.getServer();
+		if (server == null) return;
+		final java.util.UUID id = p.getUuid();
+		server.execute(() -> {
+			ServerPlayerEntity sp = server.getPlayerManager().getPlayer(id);
+			if (sp == null) return;
+			for (MobEntity mob : sp.getServerWorld().getEntitiesByClass(MobEntity.class, sp.getBoundingBox().expand(32.0), m -> m.getTarget() == sp)) {
+				mob.setTarget(null);
+				mob.setAttacker(null);
+			}
+		});
+	}
+
 	/** Records every flat face the mob's own model draws: four corners, each with a position and a texture spot. */
 	private static final class Capture implements VertexConsumer {
 		final java.util.ArrayList<float[]> verts = new java.util.ArrayList<>(); // x, y, z, u, v
@@ -1057,13 +1123,18 @@ public final class ParticleSwarm {
 
 		@Override
 		public VertexConsumer vertex(float x, float y, float z) {
-			cur = new float[] {x, y, z, 0f, 0f};
+			cur = new float[] {x, y, z, 0f, 0f, 255f, 255f, 255f};
 			verts.add(cur);
 			return this;
 		}
 
 		@Override
 		public VertexConsumer color(int red, int green, int blue, int alpha) {
+			if (cur != null) {
+				cur[5] = red;
+				cur[6] = green;
+				cur[7] = blue;
+			}
 			return this;
 		}
 
@@ -1123,19 +1194,25 @@ public final class ParticleSwarm {
 				}
 			}
 			final Capture main = new Capture();
-			final boolean[] used = {false};
+			final Capture wool = me instanceof SheepEntity ? new Capture() : null;
+			final int[] layerNo = {0};
 			VertexConsumerProvider provider = layer -> {
-				if (!used[0]) {
-					used[0] = true;
-					return main; // the mob's own body comes first; armour, wool and held items are ignored
-				}
-				return new Capture();
+				int k = layerNo[0]++;
+				if (k == 0) return main; // the mob's own body comes first
+				if (k == 1 && wool != null) return wool; // a sheep's wool is drawn next
+				return new Capture(); // armour and held items are ignored
 			};
 			var renderer = mc.getEntityRenderDispatcher().getRenderer(me);
 			((net.minecraft.client.render.entity.EntityRenderer) renderer).render(me, me.getYaw(), 1f, new MatrixStack(), provider, 15728880);
 
 			if (mimicSwing > 0) mimicSwing--;
-			java.util.List<float[]> v = main.verts;
+			int mainQuads = main.verts.size() / 4;
+			java.util.List<float[]> v = new java.util.ArrayList<>(main.verts.subList(0, mainQuads * 4));
+			NativeImage woolImg = null;
+			if (wool != null && wool.verts.size() >= 4) {
+				woolImg = armorImage(mc, WOOL_TEX);
+				if (woolImg != null) v.addAll(wool.verts.subList(0, (wool.verts.size() / 4) * 4));
+			}
 			int quads = v.size() / 4;
 			if (quads < 4) return false;
 			double[] cum = new double[quads];
@@ -1150,7 +1227,6 @@ public final class ParticleSwarm {
 			}
 			if (sum < 1e-4) return false;
 			float size = (float) Math.min(6.0, Math.max(0.9, Math.sqrt(sum * 256.0 / n) * 1.25));
-			int w = img.getWidth(), h = img.getHeight();
 			for (int i = 0; i < n; i++) {
 				double target = ((i * 0.414214) % 1.0) * sum;
 				int lo = 0, hi = quads - 1;
@@ -1167,14 +1243,18 @@ public final class ParticleSwarm {
 				tz[i] = p.getZ() + w0 * a[2] + w1 * b2[2] + w2 * c[2] + w3 * d[2];
 				double u = w0 * a[3] + w1 * b2[3] + w2 * c[3] + w3 * d[3];
 				double vv = w0 * a[4] + w1 * b2[4] + w2 * c[4] + w3 * d[4];
+				boolean isWool = lo >= mainQuads; // wool takes its colour from the dye
+				NativeImage use = isWool ? woolImg : img;
+				int w = use.getWidth(), h = use.getHeight();
+				float tintR = isWool ? a[5] / 255f : 1f, tintG = isWool ? a[6] / 255f : 1f, tintB = isWool ? a[7] / 255f : 1f;
 				int tu = MathHelper.clamp((int) (u * w), 0, w - 1), tv = MathHelper.clamp((int) (vv * h), 0, h - 1);
-				int col = img.getColor(tu, tv); // ABGR
+				int col = use.getColor(tu, tv); // ABGR
 				if ((col >>> 24) < 128) {
 					tsz[i] = 0f; // a see-through spot of the texture
 				} else {
-					mimicR[i] = (col & 255) / 255f;
-					mimicG[i] = ((col >> 8) & 255) / 255f;
-					mimicB[i] = ((col >> 16) & 255) / 255f;
+					mimicR[i] = (col & 255) / 255f * tintR;
+					mimicG[i] = ((col >> 8) & 255) / 255f * tintG;
+					mimicB[i] = ((col >> 16) & 255) / 255f * tintB;
 					tsz[i] = size;
 				}
 			}
@@ -1371,6 +1451,7 @@ public final class ParticleSwarm {
 		if (form == Form.HUMAN && (returning <= 0 || --returning <= 0)) {
 			eff = Form.HUMAN;
 			updateHitbox(mc, p, false);
+			calmPlayer = null;
 			anchorKey(mc, p); // the block you left behind stays until you press J
 			clear();
 			return;
@@ -1410,7 +1491,9 @@ public final class ParticleSwarm {
 		dashKey(mc, p);
 		copyKey(mc, p);
 		possessKey(mc, p);
+		babyKey(mc, p);
 		mobActionKey(mc, p);
+		calmMobs(mc, p);
 		boolean possessing = mimicActive;
 		boolean disguised = eff == Form.DISGUISE && block != null && disguise != null;
 
