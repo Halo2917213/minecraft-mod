@@ -84,13 +84,10 @@ public final class ParticleSwarm {
 	private final float[][] boatPoints = makeBoatPoints();
 
 	// ---- block left behind (J) ----
-	private boolean anchored;            // a block made of borrowed pixels is waiting somewhere
-	private Template anchorBlock;
-	private int[] anchorOrder;
+	private boolean anchored;            // a full block is waiting somewhere
+	private BlockState anchorState;
 	private BlockPos anchorPos;
 	private boolean jWas;                // J was held last tick
-	private final boolean[] borrowed = new boolean[MAX];
-	private final int[] borrowJ = new int[MAX];
 
 	/** True while particles (or a disguise) are showing, so the normal player model should be hidden. */
 	public boolean hasForm() {
@@ -99,12 +96,14 @@ public final class ParticleSwarm {
 
 	/** True when anything needs updating each tick. */
 	public boolean busy() {
-		return form != Form.HUMAN || haveForm;
+		return form != Form.HUMAN || haveForm || anchored;
 	}
 
 	public void reset() {
 		form = Form.HUMAN;
 		grantedFlight = false;
+		anchored = false;
+		anchorState = null;
 		clear();
 	}
 
@@ -118,8 +117,6 @@ public final class ParticleSwarm {
 		returning = 0;
 		melt = 0f;
 		boatTicks = 0;
-		anchored = false;
-		anchorBlock = null;
 	}
 
 	public void nextForm(ClientPlayerEntity p) {
@@ -134,7 +131,6 @@ public final class ParticleSwarm {
 		settle = 0;
 		melt = 0f;
 		boatTicks = 0;
-		if (next == Form.HUMAN) anchored = false; // pixels come home before you turn human
 		returning = next == Form.HUMAN && haveForm ? RETURN_TICKS : 0;
 		// the disguise message is sent once the block is known
 		if (next != Form.DISGUISE) p.sendMessage(Text.literal(next.label), true);
@@ -348,12 +344,12 @@ public final class ParticleSwarm {
 
 	// ------------------------------------------------------- block left behind
 
-	/** True for the particles that are lent to the block you leave behind. Spread evenly over your body. */
+	/** The share of your pixels that are away in the block while it is out, and that fly back when it is recalled. */
 	private static boolean isBorrowed(int i) {
 		return (i * 37) % 100 < BORROW_PERCENT;
 	}
 
-	/** J: leave your disguise block here (borrowing some pixels), or recall them. */
+	/** J: leave a full copy of your disguise block here, or recall it. */
 	private void anchorKey(MinecraftClient mc, ClientPlayerEntity p) {
 		boolean down = mc.currentScreen == null
 			&& InputUtil.isKeyPressed(mc.getWindow().getHandle(), GLFW.GLFW_KEY_J);
@@ -362,12 +358,20 @@ public final class ParticleSwarm {
 		if (!pressed) return;
 
 		if (anchored) {
-			anchored = false; // the pixels fly back on their own
-			settle = 0;
-			p.sendMessage(Text.literal("Pixels recalled"), true);
-		} else if (form == Form.DISGUISE && block != null && disguise != null) {
-			anchorBlock = block;
-			anchorOrder = blockOrder;
+			// the block turns back into pixels that fly to you
+			if (haveForm && anchorPos != null) {
+				for (int i = 0; i < active; i++) {
+					if (!isBorrowed(i)) continue;
+					x[i] = ox[i] = anchorPos.getX() + 0.5 + (rng.nextDouble() - .5);
+					y[i] = oy[i] = anchorPos.getY() + 0.5 + (rng.nextDouble() - .5);
+					z[i] = oz[i] = anchorPos.getZ() + 0.5 + (rng.nextDouble() - .5);
+				}
+			}
+			anchored = false;
+			anchorState = null;
+			p.sendMessage(Text.literal("Block recalled"), true);
+		} else if (form == Form.DISGUISE && disguise != null) {
+			anchorState = disguise;
 			anchorPos = cell != null ? cell : BlockPos.ofFloored(p.getX(), p.getY() + 0.5, p.getZ());
 			anchored = true;
 			p.sendMessage(Text.literal("Block left behind - press J to recall"), true);
@@ -380,6 +384,7 @@ public final class ParticleSwarm {
 
 	public void tick(MinecraftClient mc, ClientPlayerEntity p) {
 		if (form == Form.HUMAN && (returning <= 0 || --returning <= 0)) {
+			anchorKey(mc, p); // the block you left behind stays until you press J
 			clear();
 			return;
 		}
@@ -467,27 +472,6 @@ public final class ParticleSwarm {
 		active = n;
 		haveForm = true;
 
-		// lend some pixels to the block left behind: they sit on it instead of following you
-		boolean anchoredNow = anchored && anchorBlock != null && anchorOrder != null && anchorPos != null;
-		int borrowedCount = 0;
-		if (anchoredNow) {
-			for (int i = 0; i < n; i++) if (isBorrowed(i)) borrowedCount++;
-		}
-		int bi = 0;
-		for (int i = 0; i < n; i++) {
-			if (anchoredNow && isBorrowed(i)) {
-				borrowed[i] = true;
-				int j = anchorOrder[(int) ((long) bi++ * anchorBlock.count / Math.max(1, borrowedCount))];
-				borrowJ[i] = j;
-				tx[i] = anchorPos.getX() + 0.5 + anchorBlock.x[j] / 16.0;
-				ty[i] = anchorPos.getY() + 0.5 + anchorBlock.y[j] / 16.0;
-				tz[i] = anchorPos.getZ() + 0.5 + anchorBlock.z[j] / 16.0;
-				tsz[i] = 1.05f;
-			} else {
-				borrowed[i] = false;
-			}
-		}
-
 		// carry particles along with you, except when they are locked to the block grid
 		double dx = 0, dy = 0, dz = 0;
 		if (hasLast && !disguised) {
@@ -501,9 +485,7 @@ public final class ParticleSwarm {
 
 		for (int i = 0; i < n; i++) {
 			ox[i] = x[i]; oy[i] = y[i]; oz[i] = z[i];
-			if (!borrowed[i]) { // borrowed pixels stay behind with the block
-				x[i] += dx; y[i] += dy; z[i] += dz;
-			}
+			x[i] += dx; y[i] += dy; z[i] += dz;
 			vx[i] = vx[i] * DAMP + (float) (tx[i] - x[i]) * STIFF + (rng.nextFloat() - .5f) * jitter;
 			vy[i] = vy[i] * DAMP + (float) (ty[i] - y[i]) * STIFF + (rng.nextFloat() - .5f) * jitter;
 			vz[i] = vz[i] * DAMP + (float) (tz[i] - z[i]) * STIFF + (rng.nextFloat() - .5f) * jitter;
@@ -511,10 +493,7 @@ public final class ParticleSwarm {
 
 			// colour: your skin, except a disguise takes the block's colours
 			float cr, cg, cb;
-			if (borrowed[i]) {
-				int j = borrowJ[i];
-				cr = anchorBlock.r[j]; cg = anchorBlock.g[j]; cb = anchorBlock.b[j];
-			} else if (disguised) {
+			if (disguised) {
 				int j = blockOrder[(int) ((long) i * block.count / n)];
 				cr = block.r[j]; cg = block.g[j]; cb = block.b[j];
 			} else if (boat) {
@@ -701,33 +680,38 @@ public final class ParticleSwarm {
 	 */
 	public void renderBlock(MinecraftClient mc, MatrixStack matrices, VertexConsumerProvider consumers,
 			Vec3d cam, boolean firstPerson) {
-		if (mc.world == null || !haveForm) return;
-		float delta = mc.getRenderTickCounter().getTickDelta(false);
-		if (firstPerson) {
-			// your own body is hidden in first person, but a block you left behind stays visible
-			if (anchored) drawParticles(matrices, cam, delta, true);
-			return;
-		}
+		if (mc.world == null) return;
+		drawAnchor(mc, matrices, consumers, cam);
+		if (firstPerson || !haveForm) return;
 		if (!solid()) {
-			drawParticles(matrices, cam, delta, false);
+			drawParticles(matrices, cam, mc.getRenderTickCounter().getTickDelta(false));
 			return;
 		}
-		RenderLayer layer = RenderLayers.getMovingBlockLayer(disguise);
+		drawRealBlock(mc, matrices, consumers, cam, disguise, cell);
+	}
+
+	/** The block left behind with J: a complete real block, so no pixels are missing from it. */
+	private void drawAnchor(MinecraftClient mc, MatrixStack matrices, VertexConsumerProvider consumers, Vec3d cam) {
+		if (!anchored || anchorState == null || anchorPos == null) return;
+		drawRealBlock(mc, matrices, consumers, cam, anchorState, anchorPos);
+	}
+
+	private static void drawRealBlock(MinecraftClient mc, MatrixStack matrices, VertexConsumerProvider consumers,
+			Vec3d cam, BlockState state, BlockPos pos) {
+		RenderLayer layer = RenderLayers.getMovingBlockLayer(state);
 		matrices.push();
-		matrices.translate(cell.getX() - cam.x, cell.getY() - cam.y, cell.getZ() - cam.z);
-		mc.getBlockRenderManager().renderBlock(disguise, cell, mc.world, matrices,
+		matrices.translate(pos.getX() - cam.x, pos.getY() - cam.y, pos.getZ() - cam.z);
+		mc.getBlockRenderManager().renderBlock(state, pos, mc.world, matrices,
 			consumers.getBuffer(layer), false, net.minecraft.util.math.random.Random.create(42L));
 		matrices.pop();
 		if (consumers instanceof VertexConsumerProvider.Immediate immediate) immediate.draw(layer);
-		// the real block is drawn above, so only the block left behind needs particles
-		if (anchored) drawParticles(matrices, cam, delta, true);
 	}
 
 	/** Nothing to draw this late in the frame; see renderBlock. */
 	public void render(MatrixStack matrices, Vec3d cam, float delta, boolean firstPerson) {
 	}
 
-	private void drawParticles(MatrixStack matrices, Vec3d cam, float delta, boolean onlyBorrowed) {
+	private void drawParticles(MatrixStack matrices, Vec3d cam, float delta) {
 		if (active == 0) return;
 		Matrix4f m = matrices.peek().getPositionMatrix();
 		BufferBuilder buf = Tessellator.getInstance().begin(VertexFormat.DrawMode.QUADS, VertexFormats.POSITION_COLOR);
@@ -736,7 +720,7 @@ public final class ParticleSwarm {
 		for (int k = 0; k < 4; k++) buf.vertex(m, 0f, 0f, 0f).color(0f, 0f, 0f, 1f);
 
 		for (int i = 0; i < active; i++) {
-			if (onlyBorrowed && !borrowed[i]) continue;
+			if (anchored && isBorrowed(i)) continue; // these pixels are out in the block you left behind
 			if (sz[i] < 0.02f) continue;
 			float cx = (float) (ox[i] + (x[i] - ox[i]) * delta - cam.x);
 			float cy = (float) (oy[i] + (y[i] - oy[i]) * delta - cam.y);
