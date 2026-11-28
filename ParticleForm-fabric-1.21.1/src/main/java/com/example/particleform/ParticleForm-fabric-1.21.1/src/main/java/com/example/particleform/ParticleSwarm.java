@@ -1,4 +1,5 @@
 
+
 package com.example.particleform;
 
 import net.minecraft.util.Arm;
@@ -86,7 +87,8 @@ public final class ParticleSwarm {
 	private static final float DAMP = 0.45f;     // velocity kept each tick
 	private static final float STIFF = 0.32f;    // pull towards target
 	private static final int SETTLE_TICKS = 16;  // time before a disguise turns into the real block
-	private static final int RETURN_TICKS = 22;  // length of the ripple before turning human again
+	private static final int RETURN_TICKS = 28;  // length of the whole change back to human
+	private static final int REVEAL_TICKS = 13;  // your normal body shows when this many of those ticks are left
 	private static final int APPEAR_TICKS = 22;  // length of the ripple when you first turn into pixels
 	private static final int MELT_DELAY = 30;    // ticks of crouching as a block before you melt into a puddle
 	private static final int GRID = 16;          // particles along one cube edge
@@ -173,7 +175,8 @@ public final class ParticleSwarm {
 
 	/** True while particles (or a disguise) are showing, so the normal player model should be hidden. */
 	public boolean hasForm() {
-		return haveForm;
+		// near the end of the change back, your body appears while the last pixels fly off it
+		return haveForm && !(form == Form.HUMAN && returning <= REVEAL_TICKS);
 	}
 
 	/** True when anything needs updating each tick. */
@@ -853,16 +856,14 @@ public final class ParticleSwarm {
 			}
 		}
 
-		// switching to or from human: a soft ripple runs over your body
-		boolean leaving = form == Form.HUMAN;
-		if (leaving || appearing > 0) {
-			float t = leaving ? 1f - returning / (float) RETURN_TICKS : 1f - appearing / (float) APPEAR_TICKS;
-			// close to the human end, pixels are a little bigger so they cover the whole body without gaps
-			float solidness = MathHelper.clamp(leaving ? (t - 0.7f) / 0.3f : (0.3f - t) / 0.3f, 0f, 1f);
+		// leaving human form: a soft ripple runs up your body
+		if (appearing > 0 && form != Form.HUMAN) {
+			float t = 1f - appearing / (float) APPEAR_TICKS;
+			// at the start, pixels are a little bigger so they cover the whole body without gaps
+			float solidness = MathHelper.clamp((0.3f - t) / 0.3f, 0f, 1f);
 			for (int i = 0; i < n; i++) {
 				double high = MathHelper.clamp((ty[i] - py) / 2.0, 0.0, 1.0);
-				double order = leaving ? 1.0 - high : high; // upwards when appearing, downwards when leaving
-				double local = MathHelper.clamp(t * 1.7 - order * 0.7, 0.0, 1.0);
+				double local = MathHelper.clamp(t * 1.7 - high * 0.7, 0.0, 1.0);
 				double wave = Math.sin(Math.PI * local);
 				wave *= wave; // eases in and out
 				double dirX = tx[i] - px, dirZ = tz[i] - pz;
@@ -873,7 +874,28 @@ public final class ParticleSwarm {
 				ty[i] += wave * 0.08;
 				tsz[i] = (float) MathHelper.lerp((double) solidness, tsz[i] * (1.0 - 0.25 * wave), 1.15);
 			}
-			if (appearing > 0) appearing--;
+			appearing--;
+		}
+
+		// back to human: the pixels swirl out, wind back in, then peel off your body and fade away
+		if (form == Form.HUMAN) {
+			float t = 1f - returning / (float) RETURN_TICKS;
+			float reveal = 1f - REVEAL_TICKS / (float) RETURN_TICKS;
+			double fade = MathHelper.clamp((t - reveal) / (0.92 - reveal), 0.0, 1.0);
+			for (int i = 0; i < n; i++) {
+				double high = MathHelper.clamp((ty[i] - py) / 2.0, 0.0, 1.0);
+				double loose = (i * 0.618034) % 1.0;
+				double local = MathHelper.clamp(t / 0.75 * 1.3 - (1.0 - high) * 0.3, 0.0, 1.0); // head first
+				double swirl = Math.sin(Math.PI * local);
+				double dirX = tx[i] - px, dirZ = tz[i] - pz;
+				double ang = Math.atan2(dirZ, dirX) + swirl * 2.4 + fade * 0.8;
+				double rad = Math.sqrt(dirX * dirX + dirZ * dirZ)
+					+ swirl * (0.35 + loose * 0.35) + fade * (0.12 + loose * 0.35);
+				tx[i] = px + Math.cos(ang) * rad;
+				tz[i] = pz + Math.sin(ang) * rad;
+				ty[i] += swirl * (loose - 0.4) * 0.3 + fade * loose * 0.45;
+				tsz[i] = (float) ((tsz[i] * (1.0 - 0.2 * swirl)) * (1.0 - fade));
+			}
 		}
 
 		// crouch in Block form (G) to melt into a puddle; let go to rebuild. Swarm form never melts.
@@ -1235,7 +1257,7 @@ public final class ParticleSwarm {
 
 	/** True when your own arm should be drawn as pixels instead of the normal hand. */
 	public boolean handActive(AbstractClientPlayerEntity player) {
-		return haveForm && body != null && player == MinecraftClient.getInstance().player;
+		return hasForm() && body != null && player == MinecraftClient.getInstance().player;
 	}
 
 	/**
@@ -1267,7 +1289,7 @@ public final class ParticleSwarm {
 	public boolean drawWeapon(LivingEntity entity, ItemStack stack, ModelTransformationMode mode, boolean leftHanded,
 			MatrixStack matrices, VertexConsumerProvider consumers, int lm) {
 		MinecraftClient mc = MinecraftClient.getInstance();
-		if (!haveForm || entity != mc.player || !mode.isFirstPerson()) return false;
+		if (!hasForm() || entity != mc.player || !mode.isFirstPerson()) return false;
 		if (!isWeapon(stack)) return false;
 		boolean trident = stack.getItem() instanceof TridentItem;
 		BakedModel model = mc.getItemRenderer().getModel(stack, mc.world, entity, entity.getId());
