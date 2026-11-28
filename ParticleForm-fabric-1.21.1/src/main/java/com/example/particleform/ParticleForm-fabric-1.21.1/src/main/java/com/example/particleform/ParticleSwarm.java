@@ -1,10 +1,36 @@
+
 package com.example.particleform;
 
+import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.item.BowItem;
+import net.minecraft.item.CrossbowItem;
+import net.minecraft.util.Hand;
+import net.minecraft.util.Arm;
+import net.minecraft.util.math.RotationAxis;
+import com.example.particleform.mixin.SpriteContentsAccessor;
+import net.minecraft.item.TridentItem;
+import net.minecraft.item.SwordItem;
+import net.minecraft.item.RangedWeaponItem;
+import net.minecraft.item.MiningToolItem;
+import net.minecraft.item.MaceItem;
+import net.minecraft.item.Items;
+import net.minecraft.entity.projectile.PersistentProjectileEntity;
+import net.minecraft.entity.LivingEntity;
+import net.minecraft.entity.Entity;
+import net.minecraft.client.texture.SpriteContents;
+import net.minecraft.client.texture.NativeImageBackedTexture;
+import net.minecraft.client.render.model.json.ModelTransformationMode;
+import net.minecraft.client.render.model.BakedModel;
+import net.minecraft.client.render.WorldRenderer;
+import net.minecraft.client.render.VertexConsumer;
+import net.minecraft.client.render.OverlayTexture;
 import com.mojang.blaze3d.systems.RenderSystem;
 import net.minecraft.block.BlockState;
 import net.minecraft.block.Blocks;
 import net.minecraft.block.LeavesBlock;
 import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.network.AbstractClientPlayerEntity;
 import net.minecraft.client.network.ClientPlayerEntity;
 import net.minecraft.client.render.BufferBuilder;
 import net.minecraft.client.render.BufferRenderer;
@@ -15,15 +41,19 @@ import net.minecraft.client.render.Tessellator;
 import net.minecraft.client.render.VertexConsumerProvider;
 import net.minecraft.client.render.VertexFormat;
 import net.minecraft.client.render.VertexFormats;
+import net.minecraft.client.texture.NativeImage;
 import net.minecraft.client.util.InputUtil;
 import net.minecraft.client.util.SkinTextures;
 import net.minecraft.client.util.math.MatrixStack;
-import net.minecraft.entity.Entity;
+import net.minecraft.component.type.DyedColorComponent;
 import net.minecraft.entity.EntityPose;
+import net.minecraft.entity.EquipmentSlot;
 import net.minecraft.entity.attribute.EntityAttributeInstance;
 import net.minecraft.entity.attribute.EntityAttributeModifier;
 import net.minecraft.entity.attribute.EntityAttributes;
 import net.minecraft.entity.mob.MobEntity;
+import net.minecraft.item.ArmorMaterial;
+import net.minecraft.item.ArmorItem;
 import net.minecraft.item.BlockItem;
 import net.minecraft.item.ItemStack;
 import net.minecraft.registry.tag.BlockTags;
@@ -39,22 +69,33 @@ import net.minecraft.util.math.Vec3d;
 import org.joml.Matrix4f;
 import org.lwjgl.glfw.GLFW;
 
-/** A swarm of cube "particles" that morphs between your body, a skin-coloured cube and a real block. */
+/** A swarm of cube "particles" that morphs between your body and a real block. Crouch in Swarm form to become a block. */
 public final class ParticleSwarm {
 	public enum Form {
-		HUMAN("Human form"), SWARM("Swarm form"), CUBE("Cube form"), DISGUISE("Disguised");
+		HUMAN("Human form"), SWARM("Swarm form"), CUBE("Block form"), DISGUISE("Disguised");
 
 		final String label;
 		Form(String label) { this.label = label; }
-		Form next() { return values()[(ordinal() + 1) % values().length]; }
+		/** G goes Human, Swarm, Block, then back to Human. */
+		Form next() { return this == HUMAN ? SWARM : this == SWARM ? CUBE : HUMAN; }
 	}
+
+	/** The one swarm in the game (used by the hand mixin). */
+	public static ParticleSwarm instance;
+
+	/** True while you are a block: the mixin makes your hitbox 1x1x1. */
+	public static volatile boolean blockHitbox;
+	public static volatile java.util.UUID hitboxPlayer;
 
 	// ---- tuning ----
 	private static final int MAX = Template.CAP;
 	private static final float DAMP = 0.45f;     // velocity kept each tick
 	private static final float STIFF = 0.32f;    // pull towards target
 	private static final int SETTLE_TICKS = 16;  // time before a disguise turns into the real block
-	private static final int RETURN_TICKS = 12;  // time to gather up before turning human again
+	private static final int RETURN_TICKS = 28;  // length of the whole change back to human
+	private static final int REVEAL_TICKS = 13;  // your normal body shows when this many of those ticks are left
+	private static final int APPEAR_TICKS = 22;  // length of the ripple when you first turn into pixels
+	private static final int MELT_DELAY = 30;    // ticks of crouching as a block before you melt into a puddle
 	private static final int GRID = 16;          // particles along one cube edge
 	private static final int CUBE_POINTS = 6 * GRID * GRID;
 	private static final int BLOCK_STEPS = 5;     // each block takes 1/5 (20%) of your pixels; the 5th recalls everything
@@ -71,6 +112,9 @@ public final class ParticleSwarm {
 	private final float[][] cubePoints = makeCubePoints();
 
 	private Form form = Form.HUMAN;
+	/** What you actually look like this tick: Swarm form while crouching counts as DISGUISE (a block). */
+	private Form eff = Form.HUMAN;
+	private int crouchTicks;
 	private int active;
 	private boolean haveForm;
 	private Template body, block;
@@ -80,6 +124,8 @@ public final class ParticleSwarm {
 	private BlockState disguise, sampled;
 	private BlockPos cell;
 	private int settle, returning, retryCooldown;
+	private int appearing;      // ticks left of the ripple after leaving human form
+	private boolean acting;     // swinging, aiming or throwing: the arms must keep up
 	private double lastX, lastY, lastZ;
 	private boolean hasLast;
 	private float light = 1f;
@@ -96,8 +142,20 @@ public final class ParticleSwarm {
 	private final java.util.List<BlockPos> anchorPositions = new java.util.ArrayList<>();
 	/** Per block: [0] = 0 waiting for you to step away, 1 placing, 2 a real solid block in the world, 3 visual only. */
 	private final java.util.List<int[]> anchorSolid = new java.util.ArrayList<>();
-	private static final int SLAM_TICKS = 26;
+	private static final int SLAM_TICKS = 28;
 	private int slamTimer;               // ticks left of the scatter after a ground slam
+	private float fallStretch;           // 0 = normal, 1 = pixels fully trailing behind during a fall
+	/** Colour of each skin pixel with your armour painted over it. */
+	private final float[] wornR = new float[MAX], wornG = new float[MAX], wornB = new float[MAX];
+	private final java.util.Map<Identifier, java.util.Optional<NativeImage>> armorImages = new java.util.HashMap<>();
+
+	// ---- arrow and trident trails ----
+	private static final int MAX_TRAIL = 1500;
+	private static final int TRAIL_LIFE = 30;     // ticks a trail pixel lasts
+	/** Each entry: x, y, z, red, green, blue, ticks left. */
+	private final java.util.ArrayDeque<double[]> trail = new java.util.ArrayDeque<>();
+	private static final Identifier WHITE_ID = Identifier.of("particleform", "white");
+	private boolean whiteReady;
 
 	// ---- pixel copies (N) ----
 	private static final int MAX_COPIES = 5;
@@ -113,6 +171,7 @@ public final class ParticleSwarm {
 	private int possessedId = -1;        // the mob wrapped in your pixels, or -1
 	private java.util.UUID possessedUuid;
 	private boolean mWas;
+
 	private boolean jWas, kWas;          // J / K were held last tick
 	private boolean bWas, vWas;          // B (teleport) / V (dash) were held last tick
 	private int actionCooldown;          // ticks before the next dash or teleport
@@ -122,23 +181,34 @@ public final class ParticleSwarm {
 	private boolean wasGround = true;    // for the ground slam
 	private float airMin;                // fastest fall speed since you left the ground
 
+	public ParticleSwarm() {
+		instance = this;
+		HudRenderCallback.EVENT.register((context, tickCounter) -> drawBlockBorder(context));
+	}
+
 	/** True while particles (or a disguise) are showing, so the normal player model should be hidden. */
 	public boolean hasForm() {
-		return haveForm;
+		// near the end of the change back, your body appears while the last pixels fly off it
+		return haveForm && !(form == Form.HUMAN && returning <= REVEAL_TICKS);
 	}
 
 	/** True when anything needs updating each tick. */
 	public boolean busy() {
-		return form != Form.HUMAN || haveForm || !anchorPositions.isEmpty() || !copies.isEmpty();
+		return form != Form.HUMAN || haveForm || !anchorPositions.isEmpty() || !copies.isEmpty() || !trail.isEmpty();
 	}
 
 	public void reset() {
 		form = Form.HUMAN;
+		eff = Form.HUMAN;
 		grantedFlight = false;
 		anchorStates.clear();
 		anchorPositions.clear();
 		anchorSolid.clear();
 		copies.clear();
+		trail.clear();
+		MinecraftClient mc = MinecraftClient.getInstance();
+		if (blockHitbox && mc.player != null) updateHitbox(mc, mc.player, false);
+		else blockHitbox = false;
 		releasePossession();
 		clear();
 	}
@@ -151,8 +221,15 @@ public final class ParticleSwarm {
 		cell = null;
 		settle = 0;
 		returning = 0;
+		appearing = 0;
 		melt = 0f;
 		boatTicks = 0;
+		crouchTicks = 0;
+		fallStretch = 0f;
+		slamTimer = 0;
+		// armour textures are read again next time, so a new resource pack is picked up
+		for (java.util.Optional<NativeImage> img : armorImages.values()) img.ifPresent(NativeImage::close);
+		armorImages.clear();
 	}
 
 	public void nextForm(ClientPlayerEntity p) {
@@ -161,16 +238,36 @@ public final class ParticleSwarm {
 
 	public void setForm(ClientPlayerEntity p, Form next) {
 		if (next == form) return;
+		appearing = form == Form.HUMAN ? APPEAR_TICKS : 0;
 		form = next;
 		disguise = null;
 		cell = null;
 		settle = 0;
 		melt = 0f;
 		boatTicks = 0;
-		if (next != Form.CUBE && next != Form.DISGUISE) releasePossession();
+		crouchTicks = 0;
+		if (next != Form.CUBE) releasePossession();
 		returning = next == Form.HUMAN && haveForm ? RETURN_TICKS : 0;
 		// the disguise message is sent once the block is known
 		if (next != Form.DISGUISE) p.sendMessage(Text.literal(next.label), true);
+	}
+
+	// --------------------------------------------------------------- hitbox
+
+	/** Makes your hitbox one block (1x1x1) while you are a block. The PlayerDimensionsMixin reads blockHitbox. */
+	private void updateHitbox(MinecraftClient mc, ClientPlayerEntity p, boolean on) {
+		if (blockHitbox == on) return;
+		blockHitbox = on;
+		hitboxPlayer = p.getUuid();
+		p.calculateDimensions();
+		MinecraftServer server = mc.getServer();
+		if (server != null) {
+			java.util.UUID id = p.getUuid();
+			server.execute(() -> {
+				ServerPlayerEntity sp = server.getPlayerManager().getPlayer(id);
+				if (sp != null) sp.calculateDimensions();
+			});
+		}
 	}
 
 	// ---------------------------------------------------------------- flight
@@ -444,8 +541,8 @@ public final class ParticleSwarm {
 		}
 		if (!jPressed) return;
 
-		if (form != Form.DISGUISE || disguise == null) {
-			p.sendMessage(Text.literal("Disguise as a block first (G), then press J"), true);
+		if (eff != Form.DISGUISE || disguise == null) {
+			p.sendMessage(Text.literal("Crouch (Shift) in Swarm form to become a block, then press J"), true);
 			return;
 		}
 		BlockPos here = cell != null ? cell : BlockPos.ofFloored(p.getX(), p.getY() + 0.5, p.getZ());
@@ -619,7 +716,7 @@ public final class ParticleSwarm {
 		p.sendMessage(Text.literal("Pixel copy made (" + copies.size() + "/" + MAX_COPIES + ") - K removes all"), true);
 	}
 
-	/** M: while melted into a puddle, wrap the nearest mob in your pixels and control it. M again lets it go. */
+	/** M: while melted into a puddle (Block form, hold Shift), wrap the nearest mob in your pixels and control it. M again lets it go. */
 	private void possessKey(MinecraftClient mc, ClientPlayerEntity p) {
 		boolean down = mc.currentScreen == null && InputUtil.isKeyPressed(mc.getWindow().getHandle(), GLFW.GLFW_KEY_M);
 		boolean pressed = down && !mWas;
@@ -631,8 +728,8 @@ public final class ParticleSwarm {
 			p.sendMessage(Text.literal("Mob released"), true);
 			return;
 		}
-		if ((form != Form.CUBE && form != Form.DISGUISE) || melt < 0.5f) {
-			p.sendMessage(Text.literal("Melt into a puddle first (cube or disguise form, hold sneak), then press M near a mob"), true);
+		if (eff != Form.CUBE || melt < 0.5f) {
+			p.sendMessage(Text.literal("Melt into a puddle first (G to Block form, hold Shift), then press M near a mob"), true);
 			return;
 		}
 		if (mc.getServer() == null) {
@@ -754,11 +851,11 @@ public final class ParticleSwarm {
 		}
 	}
 
-	/** Landing hard in Swarm form turns everything below your torso to water: it spreads outwards, then pulls back. */
+	/** Landing hard in Swarm form splashes you: everything below your head bursts outwards, then pulls back. */
 	private void slam(int n, float fallSpeed, double py) {
 		float power = Math.min(1.2f, 0.4f + fallSpeed * 0.4f);
 		for (int i = 0; i < n; i++) {
-			if (ty[i] - py >= 0.75) continue; // head and torso stay up
+			if (ty[i] - py >= 1.45) continue; // the head stays together
 			double a = i * 2.399963;
 			float push = power * (0.3f + rng.nextFloat() * 0.5f);
 			vx[i] += (float) Math.cos(a) * push;
@@ -770,11 +867,29 @@ public final class ParticleSwarm {
 	// ------------------------------------------------------------------ tick
 
 	public void tick(MinecraftClient mc, ClientPlayerEntity p) {
+		updateTrails(mc, p);
 		if (form == Form.HUMAN && (returning <= 0 || --returning <= 0)) {
+			eff = Form.HUMAN;
+			updateHitbox(mc, p, false);
 			anchorKey(mc, p); // the block you left behind stays until you press J
 			clear();
 			return;
 		}
+
+		// Crouching in Swarm form turns you into a block (held block, tree above you, or the ground under you).
+		boolean blockMode = form == Form.SWARM && p.isSneaking()
+			&& !p.getAbilities().flying && !p.isTouchingWater() && !p.isFallFlying();
+		eff = blockMode ? Form.DISGUISE : form;
+		if (eff == Form.DISGUISE) {
+			crouchTicks++;
+		} else {
+			crouchTicks = 0;
+			disguise = null;
+			cell = null;
+			settle = 0;
+		}
+		updateHitbox(mc, p, eff == Form.DISGUISE || eff == Form.CUBE);
+
 		updateBody(p);
 		if (body == null) {
 			haveForm = false;
@@ -783,11 +898,12 @@ public final class ParticleSwarm {
 
 		double px = p.getX(), py = p.getY(), pz = p.getZ();
 		int n = Math.min(body.count, MAX);
+		dressUp(mc, p);
 
 		updateBoat(mc, p);
 		boolean boat = boatTicks > 0;
 
-		if (form == Form.DISGUISE) {
+		if (eff == Form.DISGUISE) {
 			updateDisguise(mc, p);
 		}
 		anchorKey(mc, p);
@@ -796,7 +912,7 @@ public final class ParticleSwarm {
 		possessKey(mc, p);
 		updatePossession(mc, p);
 		boolean possessing = possessedId != -1;
-		boolean disguised = form == Form.DISGUISE && block != null && disguise != null && !possessing;
+		boolean disguised = eff == Form.DISGUISE && block != null && disguise != null;
 
 		if (disguised) {
 			BlockPos now = BlockPos.ofFloored(px, py + 0.5, pz);
@@ -813,7 +929,7 @@ public final class ParticleSwarm {
 				tz[i] = cell.getZ() + 0.5 + block.z[j] / 16.0;
 				tsz[i] = 1.05f;
 			}
-		} else if (form == Form.CUBE || form == Form.DISGUISE) {
+		} else if (eff == Form.CUBE || eff == Form.DISGUISE) {
 			for (int i = 0; i < n; i++) {
 				float[] c = cubePoints[(int) ((long) i * CUBE_POINTS / n)];
 				tx[i] = px + c[0] / 16.0;
@@ -821,7 +937,7 @@ public final class ParticleSwarm {
 				tz[i] = pz + c[2] / 16.0;
 				tsz[i] = 1f;
 			}
-		} else if (form == Form.SWARM && p.getAbilities().flying) {
+		} else if (eff == Form.SWARM && p.getAbilities().flying) {
 			age++;
 			flightTargets(p, n, hasLast ? px - lastX : 0, hasLast ? py - lastY : 0, hasLast ? pz - lastZ : 0);
 		} else if (boat) {
@@ -831,19 +947,86 @@ public final class ParticleSwarm {
 			for (int i = 0; i < n; i++) tsz[i] = body.size[bodyOrder[i]] * 0.95f;
 		}
 
-		// after a slam, everything below the torso runs outwards like water, then flows back
-		if (slamTimer > 0 && form == Form.SWARM) {
+		// falling in Swarm form: your pixels trail behind, the higher ones the most
+		boolean falling = eff == Form.SWARM && !boat && !p.isOnGround() && !p.getAbilities().flying
+			&& !p.isFallFlying() && !p.isTouchingWater() && hasLast;
+		if (falling) {
+			float want = (float) MathHelper.clamp((lastY - py - 0.4) * 2.5, 0.0, 1.0);
+			fallStretch += (want - fallStretch) * 0.25f;
+		} else {
+			fallStretch = 0f;
+		}
+		if (fallStretch > 0.01f) {
+			for (int i = 0; i < n; i++) {
+				double high = MathHelper.clamp((ty[i] - py) / 2.0, 0.0, 1.1);
+				double loose = (i * 0.618034) % 1.0;
+				ty[i] += fallStretch * high * (1.5 + loose * loose * 0.8);
+				tx[i] += fallStretch * Math.cos(i * 2.399963) * loose * 0.12;
+				tz[i] += fallStretch * Math.sin(i * 2.399963) * loose * 0.12;
+			}
+		}
+
+		// after a hard landing, your head drops while the rest splashes into a ring, then you rebuild
+		if (slamTimer > 0 && eff == Form.SWARM) {
 			float prog = 1f - slamTimer / (float) SLAM_TICKS;
-			float spread = prog < 0.3f ? prog / 0.3f : prog > 0.7f ? (1f - prog) / 0.3f : 1f;
+			float spread = prog < 0.15f ? prog / 0.15f : prog > 0.55f ? (1f - prog) / 0.45f : 1f;
 			spread = spread * spread * (3f - 2f * spread);
 			for (int i = 0; i < n; i++) {
-				if (ty[i] - py >= 0.75) continue;
+				double high = ty[i] - py;
+				if (high >= 1.45) {
+					ty[i] -= spread * 1.1;
+					continue;
+				}
 				double ang = i * 2.399963;
-				double rad = Math.sqrt((i * 0.754877) % 1.0) * 1.4 * spread;
-				tx[i] = MathHelper.lerp(spread, tx[i], px + Math.cos(ang) * rad);
-				tz[i] = MathHelper.lerp(spread, tz[i], pz + Math.sin(ang) * rad);
-				double ripple = 0.03 + 0.03 * Math.sin(rad * 8.0 - slamTimer * 0.8) + ((i * 0.618034) % 1.0) * 0.04;
-				ty[i] = MathHelper.lerp(spread, ty[i], py + ripple);
+				double s = (i * 0.754877) % 1.0;
+				boolean wide = high < 0.75 || i % 3 == 0;
+				double rad = wide ? 0.4 + 1.6 * Math.sqrt(s) : 0.6 * Math.sqrt(s);
+				double low = wide ? 0.03 + ((i * 0.618034) % 1.0) * 0.12 : 0.1 + 0.45 * (1.0 - rad / 0.6);
+				tx[i] = MathHelper.lerp((double) spread, tx[i], px + Math.cos(ang) * rad);
+				tz[i] = MathHelper.lerp((double) spread, tz[i], pz + Math.sin(ang) * rad);
+				ty[i] = MathHelper.lerp((double) spread, ty[i], py + low);
+			}
+		}
+
+		// leaving human form: a soft ripple runs up your body
+		if (appearing > 0 && form != Form.HUMAN) {
+			float t = 1f - appearing / (float) APPEAR_TICKS;
+			// at the start, pixels are a little bigger so they cover the whole body without gaps
+			float solidness = MathHelper.clamp((0.3f - t) / 0.3f, 0f, 1f);
+			for (int i = 0; i < n; i++) {
+				double high = MathHelper.clamp((ty[i] - py) / 2.0, 0.0, 1.0);
+				double local = MathHelper.clamp(t * 1.7 - high * 0.7, 0.0, 1.0);
+				double wave = Math.sin(Math.PI * local);
+				wave *= wave; // eases in and out
+				double dirX = tx[i] - px, dirZ = tz[i] - pz;
+				double ang = Math.atan2(dirZ, dirX) + wave * 0.9; // a slight twirl
+				double rad = Math.sqrt(dirX * dirX + dirZ * dirZ) + wave * (0.16 + ((i * 0.618034) % 1.0) * 0.1);
+				tx[i] = px + Math.cos(ang) * rad;
+				tz[i] = pz + Math.sin(ang) * rad;
+				ty[i] += wave * 0.08;
+				tsz[i] = (float) MathHelper.lerp((double) solidness, tsz[i] * (1.0 - 0.25 * wave), 1.15);
+			}
+			appearing--;
+		}
+
+		// back to human: the pixels swirl out, wind back in, then peel off your body and fade away
+		if (form == Form.HUMAN) {
+			float t = 1f - returning / (float) RETURN_TICKS;
+			float reveal = 1f - REVEAL_TICKS / (float) RETURN_TICKS;
+			double fade = MathHelper.clamp((t - reveal) / (0.92 - reveal), 0.0, 1.0);
+			for (int i = 0; i < n; i++) {
+				double high = MathHelper.clamp((ty[i] - py) / 2.0, 0.0, 1.0);
+				double loose = (i * 0.618034) % 1.0;
+				double local = MathHelper.clamp(t / 0.75 * 1.3 - (1.0 - high) * 0.3, 0.0, 1.0); // head first
+				double swirl = Math.sin(Math.PI * local);
+				double dirX = tx[i] - px, dirZ = tz[i] - pz;
+				double ang = Math.atan2(dirZ, dirX) + swirl * 2.4 + fade * 0.8;
+				double rad = Math.sqrt(dirX * dirX + dirZ * dirZ)
+					+ swirl * (0.35 + loose * 0.35) + fade * (0.12 + loose * 0.35);
+				tx[i] = px + Math.cos(ang) * rad;
+				tz[i] = pz + Math.sin(ang) * rad;
+				ty[i] += swirl * (loose - 0.4) * 0.3 + fade * loose * 0.45;
+				tsz[i] = (float) ((tsz[i] * (1.0 - 0.2 * swirl)) * (1.0 - fade));
 			}
 		}
 
@@ -853,8 +1036,8 @@ public final class ParticleSwarm {
 			if (target != null) possessTargets(target, n);
 		}
 
-		// hold sneak in block form to melt into a puddle; let go to rebuild
-		boolean blockForm = form == Form.CUBE || form == Form.DISGUISE;
+		// crouch in Block form (G) to melt into a puddle; let go to rebuild. Swarm form never melts.
+		boolean blockForm = eff == Form.CUBE;
 		if (blockForm && p.isSneaking() && p.isOnGround()) melt = Math.min(1f, melt + 0.04f);
 		else melt = Math.max(0f, melt - 0.08f);
 		if (blockForm && melt > 0f && !possessing) {
@@ -874,9 +1057,9 @@ public final class ParticleSwarm {
 				vx[i] = (rng.nextFloat() - .5f) * .08f;
 				vy[i] = (rng.nextFloat() - .5f) * .08f;
 				vz[i] = (rng.nextFloat() - .5f) * .08f;
-				r[i] = body.r[k];
-				g[i] = body.g[k];
-				b[i] = body.b[k];
+				r[i] = wornR[k];
+				g[i] = wornG[k];
+				b[i] = wornB[k];
 				sz[i] = body.size[k] * 0.95f;
 			}
 			System.arraycopy(sx, 0, tx, 0, n);
@@ -898,7 +1081,7 @@ public final class ParticleSwarm {
 		if (!onGround) {
 			airMin = Math.min(airMin, (float) fall);
 		} else {
-			if (!wasGround && airMin < -0.55f && form == Form.SWARM && !boat) slam(n, -airMin, py);
+			if (!wasGround && airMin < -0.5f && eff == Form.SWARM && !boat) slam(n, -airMin, py);
 			airMin = 0f;
 		}
 		wasGround = onGround;
@@ -906,14 +1089,18 @@ public final class ParticleSwarm {
 
 		if (slamTimer > 0) slamTimer--;
 		float stiff = slamTimer > 0 ? STIFF * 0.7f : STIFF;
-		float jitter = boat ? 0.003f : form == Form.SWARM ? 0.014f : form == Form.CUBE ? 0.006f : 0f;
+		float jitter = appearing > 0 || form == Form.HUMAN ? 0f : boat ? 0.003f : eff == Form.SWARM ? 0.014f : eff == Form.CUBE ? 0.006f : 0f;
 
+		boolean posed = acting && eff == Form.SWARM && !boat && !p.getAbilities().flying;
 		for (int i = 0; i < n; i++) {
 			ox[i] = x[i]; oy[i] = y[i]; oz[i] = z[i];
 			x[i] += dx; y[i] += dy; z[i] += dz;
-			vx[i] = vx[i] * DAMP + (float) (tx[i] - x[i]) * stiff + (rng.nextFloat() - .5f) * jitter;
-			vy[i] = vy[i] * DAMP + (float) (ty[i] - y[i]) * stiff + (rng.nextFloat() - .5f) * jitter;
-			vz[i] = vz[i] * DAMP + (float) (tz[i] - z[i]) * stiff + (rng.nextFloat() - .5f) * jitter;
+			int limb = posed ? body.part[bodyOrder[i]] : -1;
+			boolean quick = limb == Template.R_ARM || limb == Template.L_ARM; // fast arm movement
+			float keep = quick ? 0.15f : DAMP, pull = quick ? 0.75f : stiff;
+			vx[i] = vx[i] * keep + (float) (tx[i] - x[i]) * pull + (rng.nextFloat() - .5f) * jitter;
+			vy[i] = vy[i] * keep + (float) (ty[i] - y[i]) * pull + (rng.nextFloat() - .5f) * jitter;
+			vz[i] = vz[i] * keep + (float) (tz[i] - z[i]) * pull + (rng.nextFloat() - .5f) * jitter;
 			x[i] += vx[i]; y[i] += vy[i]; z[i] += vz[i];
 
 			// colour: your skin, except a disguise takes the block's colours
@@ -926,13 +1113,13 @@ public final class ParticleSwarm {
 				cr = q[3]; cg = q[4]; cb = q[5];
 			} else {
 				int rank = i;
-				if (form == Form.CUBE && !possessing) {
+				if (eff == Form.CUBE && !possessing) {
 					// particles sharing a cube point share a colour, which stops flickering
 					int point = (int) ((long) i * CUBE_POINTS / n);
 					rank = (int) ((long) point * n / CUBE_POINTS);
 				}
 				int k = bodyOrder[rank];
-				cr = body.r[k]; cg = body.g[k]; cb = body.b[k];
+				cr = wornR[k]; cg = wornG[k]; cb = wornB[k];
 			}
 			r[i] += (cr - r[i]) * .22f;
 			g[i] += (cg - g[i]) * .22f;
@@ -1069,6 +1256,40 @@ public final class ParticleSwarm {
 		ang[Template.L_LEG] = -sw;
 		ang[Template.R_ARM] = -sw * 0.7f;
 		ang[Template.L_ARM] = sw * 0.7f;
+		// attacking, drawing a bow, loading a crossbow and raising a trident
+		int mainArm = p.getMainArm() == Arm.LEFT ? Template.L_ARM : Template.R_ARM;
+		float inward = 0f; // how far the other arm reaches across your body
+		int otherArm = -1;
+		ItemStack using = p.isUsingItem() ? p.getActiveItem() : ItemStack.EMPTY;
+		int useArm = p.getActiveHand() == Hand.MAIN_HAND ? mainArm : opposite(mainArm);
+		ItemStack held = p.getMainHandStack();
+		boolean loaded = held.getItem() instanceof CrossbowItem && CrossbowItem.isCharged(held);
+		float pitch = (float) Math.toRadians(p.getPitch());
+		acting = false;
+		if (using.getItem() instanceof TridentItem) {
+			ang[useArm] = -3.3f; // arm up and back, ready to throw
+			acting = true;
+		} else if (using.getItem() instanceof BowItem || loaded) {
+			int aim = loaded ? mainArm : useArm;
+			otherArm = opposite(aim);
+			ang[aim] = -1.5708f + pitch;
+			ang[otherArm] = -1.5708f + pitch;
+			inward = 0.55f;
+			acting = true;
+		} else if (using.getItem() instanceof CrossbowItem) {
+			otherArm = opposite(useArm);
+			float pull = Math.min(1f, p.getItemUseTime() / 25f);
+			ang[useArm] = -0.9f;
+			ang[otherArm] = -1.2f + pull * 0.6f;
+			inward = 0.55f;
+			acting = true;
+		}
+		float swing = p.getHandSwingProgress(1f);
+		if (swing > 0f) {
+			int arm = p.preferredHand == Hand.OFF_HAND ? opposite(mainArm) : mainArm;
+			ang[arm] -= MathHelper.sin(MathHelper.sqrt(swing) * (float) Math.PI) * 1.8f;
+			acting = true;
+		}
 		float[] cs = new float[6], sn = new float[6];
 		for (int k = 0; k < 6; k++) {
 			cs[k] = MathHelper.cos(ang[k]);
@@ -1083,6 +1304,9 @@ public final class ParticleSwarm {
 			float lx = t.x[k], ly = t.y[k], lz = t.z[k];
 			int part = t.part[k];
 
+			if (part == otherArm) { // hands come together in front of you
+				lx -= Math.signum(lx) * inward * Math.max(0f, 22f - ly);
+			}
 			if (part >= Template.R_ARM) { // limb swing about shoulder / hip
 				float pivY = part <= Template.L_ARM ? 22f : 12f;
 				float dy = ly - pivY, dz = lz;
@@ -1105,10 +1329,380 @@ public final class ParticleSwarm {
 		}
 	}
 
+	// ---------------------------------------------------------------- armour
+
+	/** Paints whatever armour you are wearing over your skin pixels. */
+	private void dressUp(MinecraftClient mc, ClientPlayerEntity p) {
+		ItemStack helmet = p.getEquippedStack(EquipmentSlot.HEAD);
+		ItemStack chest = p.getEquippedStack(EquipmentSlot.CHEST);
+		ItemStack legs = p.getEquippedStack(EquipmentSlot.LEGS);
+		ItemStack boots = p.getEquippedStack(EquipmentSlot.FEET);
+		int n = Math.min(body.count, MAX);
+		for (int k = 0; k < n; k++) {
+			wornR[k] = body.r[k];
+			wornG[k] = body.g[k];
+			wornB[k] = body.b[k];
+			int part = body.part[k];
+			if (part == Template.HEAD) {
+				paintArmor(mc, k, helmet, false);
+			} else if (part == Template.BODY) {
+				if (!paintArmor(mc, k, chest, false)) paintArmor(mc, k, legs, true);
+			} else if (part == Template.R_ARM || part == Template.L_ARM) {
+				paintArmor(mc, k, chest, false);
+			} else {
+				if (!paintArmor(mc, k, boots, false)) paintArmor(mc, k, legs, true);
+			}
+		}
+	}
+
+	/** Colours one pixel from a piece of armour. False if that armour does not cover it. */
+	private boolean paintArmor(MinecraftClient mc, int k, ItemStack stack, boolean leggings) {
+		if (!(stack.getItem() instanceof ArmorItem armor)) return false;
+		boolean painted = false;
+		for (ArmorMaterial.Layer layer : armor.getMaterial().value().layers()) {
+			NativeImage img = armorImage(mc, layer.getTexture(leggings));
+			if (img == null) continue;
+			int c = armorTexel(img, k); // ABGR
+			if ((c >>> 24) < 128) continue;
+			int tint = layer.isDyeable() ? DyedColorComponent.getColor(stack, 0xFFA06540) : 0xFFFFFFFF;
+			wornR[k] = (c & 255) / 255f * (((tint >> 16) & 255) / 255f);
+			wornG[k] = ((c >> 8) & 255) / 255f * (((tint >> 8) & 255) / 255f);
+			wornB[k] = ((c >> 16) & 255) / 255f * ((tint & 255) / 255f);
+			painted = true;
+		}
+		return painted;
+	}
+
+	/** The armour texture pixel that lies over skin pixel k. */
+	private int armorTexel(NativeImage img, int k) {
+		int part = body.part[k];
+		boolean arm = part == Template.R_ARM || part == Template.L_ARM;
+		boolean leg = part == Template.R_LEG || part == Template.L_LEG;
+		boolean left = part == Template.L_ARM || part == Template.L_LEG;
+		int u = part == Template.HEAD ? 0 : part == Template.BODY ? 16 : arm ? 40 : 0;
+		int v = part == Template.HEAD ? 0 : 16;
+		int w = arm || leg ? 4 : 8, h = part == Template.HEAD ? 8 : 12, d = part == Template.HEAD ? 8 : 4;
+
+		// position inside the body part, from -1 to 1 on each axis
+		float armW = bodySlim ? 3f : 4f;
+		float cx = arm ? 4f + armW / 2f : leg ? 2f : 0f;
+		if (left) cx = -cx;
+		float cy = part == Template.HEAD ? 28f : leg ? 6f : 18f;
+		float nx = (body.x[k] - cx) / ((arm ? armW : w) / 2f);
+		float ny = (body.y[k] - cy) / (h / 2f);
+		float nz = body.z[k] / (d / 2f);
+		if (left) nx = -nx; // left limbs use the right limb's texture, mirrored
+
+		int tu, tv;
+		float ax = Math.abs(nx), ay = Math.abs(ny), az = Math.abs(nz);
+		if (ay >= ax && ay >= az) { // top or bottom
+			tu = u + d + (ny > 0 ? 0 : w) + cell((1f - nx) / 2f, w);
+			tv = v + cell(ny > 0 ? (nz + 1f) / 2f : (1f - nz) / 2f, d);
+		} else {
+			tv = v + d + cell((1f - ny) / 2f, h);
+			if (az >= ax) { // front or back
+				tu = nz > 0 ? u + d + cell((1f - nx) / 2f, w) : u + 2 * d + w + cell((nx + 1f) / 2f, w);
+			} else { // sides
+				tu = nx > 0 ? u + cell((nz + 1f) / 2f, d) : u + d + w + cell((1f - nz) / 2f, d);
+			}
+		}
+		int scale = Math.max(1, img.getWidth() / 64);
+		return img.getColor(Math.min(img.getWidth() - 1, tu * scale + scale / 2),
+			Math.min(img.getHeight() - 1, tv * scale + scale / 2));
+	}
+
+	private static int cell(float fraction, int cells) {
+		return MathHelper.clamp((int) (fraction * cells), 0, cells - 1);
+	}
+
+	private NativeImage armorImage(MinecraftClient mc, Identifier id) {
+		java.util.Optional<NativeImage> cached = armorImages.get(id);
+		if (cached == null) {
+			cached = java.util.Optional.empty();
+			var resource = mc.getResourceManager().getResource(id);
+			if (resource.isPresent()) {
+				try (java.io.InputStream in = resource.get().getInputStream()) {
+					cached = java.util.Optional.of(NativeImage.read(in));
+				} catch (java.io.IOException e) {
+					ParticleFormClient.LOGGER.warn("Could not read armour texture {}", id, e);
+				}
+			}
+			armorImages.put(id, cached);
+		}
+		return cached.orElse(null);
+	}
+
+	private static int opposite(int arm) {
+		return arm == Template.R_ARM ? Template.L_ARM : Template.R_ARM;
+	}
+
+	// ------------------------------------------------------------ block border
+
+	/** First person: pixels along the top and bottom of the screen show which block you are. */
+	private void drawBlockBorder(DrawContext context) {
+		MinecraftClient mc = MinecraftClient.getInstance();
+		if (eff != Form.DISGUISE || disguise == null || block == null || block.count == 0) return;
+		if (mc.options.hudHidden || !mc.options.getPerspective().isFirstPerson()) return;
+		int width = context.getScaledWindowWidth(), height = context.getScaledWindowHeight();
+		int size = Math.max(4, width / 64);
+		// the top strip uses the top of the block (grass), the bottom strip uses its sides (dirt)
+		java.util.List<Integer> upper = new java.util.ArrayList<>(), lower = new java.util.ArrayList<>();
+		for (int k = 0; k < block.count; k++) {
+			if (block.y[k] > 7.9f) upper.add(k);
+			else if (block.y[k] < 0f && block.y[k] > -7.9f) lower.add(k);
+		}
+		for (int row = 0; row < 4; row++) {
+			for (int col = 0; col * size < width; col++) {
+				int hash = ((col * 73856093) ^ (row * 19349663)) >>> 3;
+				if (row > 0 && hash % 4 < row) continue; // ragged inner edge
+				int x = col * size;
+				pixel(context, upper, hash, x, row * size, size, row);
+				int y = height - (row + 1) * size;
+				boolean overHotbar = x + size > width / 2 - 96 && x < width / 2 + 96 && y < height - size;
+				if (!overHotbar) pixel(context, lower, hash / 7, x, y, size, row);
+			}
+		}
+	}
+
+	private void pixel(DrawContext context, java.util.List<Integer> from, int hash, int x, int y, int size, int row) {
+		int k = from.isEmpty() ? hash % block.count : from.get(hash % from.size());
+		int alpha = 255 - row * 50;
+		int colour = alpha << 24 | (int) (block.r[k] * 255) << 16 | (int) (block.g[k] * 255) << 8 | (int) (block.b[k] * 255);
+		context.fill(x, y, x + size, y + size, colour);
+	}
+
+	// ----------------------------------------------------------- first-person hand
+
+	/** True when your own arm should be drawn as pixels instead of the normal hand. */
+	public boolean handActive(AbstractClientPlayerEntity player) {
+		return hasForm() && body != null && player == MinecraftClient.getInstance().player;
+	}
+
+	/**
+	 * Draws one arm as skin-coloured pixel cubes. Called from the hand mixin with the matrices that
+	 * Minecraft sets up for the first-person arm (model space: x = player's left, y down, z backwards).
+	 */
+	public boolean drawHand(MatrixStack matrices, boolean right) {
+		MinecraftClient mc = MinecraftClient.getInstance();
+		if (body == null || mc.world == null || mc.player == null) return false;
+		int want = right ? Template.R_ARM : Template.L_ARM;
+		VertexConsumer buf = pixelBuffer(mc, mc.getBufferBuilders().getEntityVertexConsumers());
+		int lm = WorldRenderer.getLightmapCoordinates(mc.world, BlockPos.ofFloored(mc.player.getEyePos()));
+
+		float h = 0.5f / 16f * 0.9f;
+		for (int i = 0; i < body.count; i++) {
+			if (body.part[i] != want) continue;
+			// my body frame (x right, y up, z forward, pixels) -> Minecraft model space
+			float cx = -body.x[i] / 16f;
+			float cy = (24f - body.y[i]) / 16f;
+			float cz = -body.z[i] / 16f;
+			litCube(buf, matrices.peek(), cx, cy, cz, h, wornR[i], wornG[i], wornB[i], lm);
+		}
+		return true;
+	}
+
+	// ------------------------------------------------------------------ weapon
+
+	/** Draws a held weapon or tool as separate pixel cubes. False means: draw it the normal way. */
+	public boolean drawWeapon(LivingEntity entity, ItemStack stack, ModelTransformationMode mode, boolean leftHanded,
+			MatrixStack matrices, VertexConsumerProvider consumers, int lm) {
+		MinecraftClient mc = MinecraftClient.getInstance();
+		if (!hasForm() || entity != mc.player || !mode.isFirstPerson()) return false;
+		if (!isWeapon(stack)) return false;
+		boolean trident = stack.getItem() instanceof TridentItem;
+		BakedModel model = mc.getItemRenderer().getModel(stack, mc.world, entity, entity.getId());
+		// the trident has a special 3D model, so hold its picture the way a sword is held
+		BakedModel pose = trident
+			? mc.getItemRenderer().getModel(new ItemStack(Items.IRON_SWORD), mc.world, entity, entity.getId())
+			: model;
+
+		matrices.push();
+		pose.getTransformation().getTransformation(mode).apply(leftHanded, matrices);
+		matrices.translate(-0.5f, -0.5f, -0.5f);
+		itemPixels(pixelBuffer(mc, consumers), matrices.peek(), model, lm,
+			!(stack.getItem() instanceof RangedWeaponItem));
+		matrices.pop();
+		return true;
+	}
+
+	private static boolean isWeapon(ItemStack stack) {
+		return stack.getItem() instanceof TridentItem || stack.getItem() instanceof SwordItem
+			|| stack.getItem() instanceof MiningToolItem || stack.getItem() instanceof RangedWeaponItem
+			|| stack.getItem() instanceof MaceItem;
+	}
+
+	/** One small cube for every solid pixel of the item's picture, in a 1 x 1 square. */
+	private static void itemPixels(VertexConsumer buf, MatrixStack.Entry entry, BakedModel model, int lm,
+			boolean moving) {
+		SpriteContents contents = model.getParticleSprite().getContents();
+		NativeImage img = ((SpriteContentsAccessor) (Object) contents).particleform$getImage();
+		int w = contents.getWidth(), h = contents.getHeight();
+		float half = 0.5f / w * 0.85f;
+		// weapon pixels drift a little, like your body pixels. Bows and crossbows stay still.
+		MinecraftClient mc = MinecraftClient.getInstance();
+		float drift = moving && mc.world != null ? 0.28f / w : 0f;
+		float time = mc.world == null ? 0f : mc.world.getTime() % 24000L + mc.getRenderTickCounter().getTickDelta(false);
+		for (int j = 0; j < h; j++) {
+			for (int i = 0; i < w; i++) {
+				int c = img.getColor(i, j); // ABGR, first animation frame
+				if ((c >>> 24) < 16) continue;
+				float phase = i * 2.4f + j * 4.1f; // every pixel moves at its own point in the cycle
+				float mx = drift * MathHelper.sin(time * 0.35f + phase);
+				float my = drift * MathHelper.sin(time * 0.29f + phase * 1.7f);
+				float mz = drift * 1.4f * MathHelper.sin(time * 0.41f + phase * 2.3f);
+				litCube(buf, entry, (i + .5f) / w + mx, 1f - (j + .5f) / h + my, 0.5f + mz, half,
+					(c & 255) / 255f, ((c >> 8) & 255) / 255f, ((c >> 16) & 255) / 255f, lm);
+			}
+		}
+	}
+
+	/** Third person: puts the pixel weapon in the hand of your pixel body. */
+	private void drawHeldInWorld(MinecraftClient mc, MatrixStack matrices, VertexConsumerProvider consumers,
+			Vec3d cam, float delta) {
+		ClientPlayerEntity p = mc.player;
+		if (p == null || body == null || eff != Form.SWARM || boatTicks > 0 || p.getAbilities().flying) return;
+		ItemStack stack = p.getMainHandStack();
+		if (!isWeapon(stack)) return;
+
+		// find the hand: the lowest pixels of the arm that holds the item
+		int arm = p.getMainArm() == Arm.LEFT ? Template.L_ARM : Template.R_ARM;
+		double hx = 0, hy = 0, hz = 0;
+		int found = 0;
+		for (int i = 0; i < active; i++) {
+			int k = bodyOrder[i];
+			if (body.part[k] != arm || body.y[k] > 14f || isAway(i)) continue;
+			hx += ox[i] + (x[i] - ox[i]) * delta;
+			hy += oy[i] + (y[i] - oy[i]) * delta;
+			hz += oz[i] + (z[i] - oz[i]) * delta;
+			found++;
+		}
+		if (found == 0) return;
+
+		boolean trident = stack.getItem() instanceof TridentItem;
+		boolean ranged = stack.getItem() instanceof RangedWeaponItem;
+		BakedModel model = mc.getItemRenderer().getModel(stack, mc.world, p, p.getId());
+		float yaw = MathHelper.lerpAngleDegrees(delta, p.prevBodyYaw, p.bodyYaw);
+		float size = trident ? 1.2f : 0.85f;
+		float grip = ranged ? 0.5f : trident ? 0.4f : 0.2f; // where the hand sits on the picture
+
+		matrices.push();
+		matrices.translate(hx / found - cam.x, hy / found - cam.y, hz / found - cam.z);
+		matrices.multiply(RotationAxis.POSITIVE_Y.rotationDegrees(-yaw - 90f)); // picture faces forward
+		// turn the weapon with the arm; when aiming or throwing, point it where you look
+		float turn;
+		boolean using = p.isUsingItem() && p.getActiveHand() == Hand.MAIN_HAND;
+		boolean aiming = ranged && (using && stack.getItem() instanceof BowItem
+			|| stack.getItem() instanceof CrossbowItem && CrossbowItem.isCharged(stack));
+		if (trident && using) {
+			turn = -45f - p.getPitch();
+		} else if (aiming) {
+			turn = -135f - p.getPitch();
+			grip = 0.5f;
+		} else {
+			float swing = p.getHandSwingProgress(delta);
+			turn = (float) Math.toDegrees(MathHelper.sin(MathHelper.sqrt(swing) * (float) Math.PI) * 1.8f);
+			if (p.preferredHand == Hand.OFF_HAND) turn = 0f;
+		}
+		matrices.multiply(RotationAxis.POSITIVE_Z.rotationDegrees(turn));
+		matrices.scale(size, size, size);
+		matrices.translate(-grip, -grip, -0.5f);
+		int lm = WorldRenderer.getLightmapCoordinates(mc.world, BlockPos.ofFloored(p.getEyePos()));
+		itemPixels(pixelBuffer(mc, consumers), matrices.peek(), model, lm,
+			!(stack.getItem() instanceof RangedWeaponItem));
+		matrices.pop();
+		if (consumers instanceof VertexConsumerProvider.Immediate immediate) {
+			immediate.draw(RenderLayer.getEntityCutoutNoCull(WHITE_ID));
+		}
+	}
+
+	/** Draws through Minecraft's own entity pipeline, with a plain white texture that the colour tints. */
+	private VertexConsumer pixelBuffer(MinecraftClient mc, VertexConsumerProvider consumers) {
+		if (!whiteReady) {
+			NativeImage white = new NativeImage(1, 1, false);
+			white.setColor(0, 0, 0xFFFFFFFF);
+			mc.getTextureManager().registerTexture(WHITE_ID, new NativeImageBackedTexture(white));
+			whiteReady = true;
+		}
+		return consumers.getBuffer(RenderLayer.getEntityCutoutNoCull(WHITE_ID));
+	}
+
+	private static void litCube(VertexConsumer buf, MatrixStack.Entry e, float cx, float cy, float cz, float h,
+			float r, float g, float b, int lm) {
+		float x0 = cx - h, x1 = cx + h, y0 = cy - h, y1 = cy + h, z0 = cz - h, z1 = cz + h;
+		litQuad(buf, e, new float[] {x0, y1, z0, x1, y1, z0, x1, y1, z1, x0, y1, z1}, 0, 1, 0, r, g, b, lm);
+		litQuad(buf, e, new float[] {x0, y0, z0, x1, y0, z0, x1, y0, z1, x0, y0, z1}, 0, -1, 0, r, g, b, lm);
+		litQuad(buf, e, new float[] {x0, y0, z0, x0, y1, z0, x0, y1, z1, x0, y0, z1}, -1, 0, 0, r, g, b, lm);
+		litQuad(buf, e, new float[] {x1, y0, z0, x1, y1, z0, x1, y1, z1, x1, y0, z1}, 1, 0, 0, r, g, b, lm);
+		litQuad(buf, e, new float[] {x0, y0, z0, x1, y0, z0, x1, y1, z0, x0, y1, z0}, 0, 0, -1, r, g, b, lm);
+		litQuad(buf, e, new float[] {x0, y0, z1, x1, y0, z1, x1, y1, z1, x0, y1, z1}, 0, 0, 1, r, g, b, lm);
+	}
+
+	private static void litQuad(VertexConsumer buf, MatrixStack.Entry e, float[] v,
+			float nx, float ny, float nz, float r, float g, float b, int lm) {
+		for (int k = 0; k < 12; k += 3) {
+			buf.vertex(e.getPositionMatrix(), v[k], v[k + 1], v[k + 2]).color(r, g, b, 1f).texture(0.5f, 0.5f)
+				.overlay(OverlayTexture.DEFAULT_UV).light(lm).normal(e, nx, ny, nz);
+		}
+	}
+
+	// ------------------------------------------------------------------ trails
+
+	/** While you are in a pixel form, your flying arrows and tridents shed pixels in your colours. */
+	private void updateTrails(MinecraftClient mc, ClientPlayerEntity p) {
+		trail.removeIf(t -> --t[6] <= 0);
+		if (form == Form.HUMAN || body == null || body.count == 0) return;
+		for (Entity e : mc.world.getEntities()) {
+			if (!(e instanceof PersistentProjectileEntity shot) || shot.getOwner() != p) continue;
+			double dx = e.getX() - e.prevX, dy = e.getY() - e.prevY, dz = e.getZ() - e.prevZ;
+			double moved = Math.sqrt(dx * dx + dy * dy + dz * dz);
+			if (moved < 0.1) continue; // stuck in something
+			int count = Math.min(30, (int) (moved / 0.12) + 1);
+			for (int k = 0; k < count; k++) {
+				double along = (k + rng.nextDouble()) / count;
+				int c = rng.nextInt(Math.min(body.count, MAX));
+				trail.add(new double[] {
+					e.prevX + dx * along + (rng.nextDouble() - .5) * 0.2,
+					e.prevY + dy * along + (rng.nextDouble() - .5) * 0.2,
+					e.prevZ + dz * along + (rng.nextDouble() - .5) * 0.2,
+					wornR[c], wornG[c], wornB[c], TRAIL_LIFE - rng.nextInt(8)});
+			}
+		}
+		while (trail.size() > MAX_TRAIL) trail.removeFirst();
+	}
+
+	private void drawTrails(MatrixStack matrices, Vec3d cam) {
+		if (trail.isEmpty()) return;
+		Matrix4f m = matrices.peek().getPositionMatrix();
+		BufferBuilder buf = Tessellator.getInstance().begin(VertexFormat.DrawMode.QUADS, VertexFormats.POSITION_COLOR);
+		for (int k = 0; k < 4; k++) buf.vertex(m, 0f, 0f, 0f).color(0f, 0f, 0f, 1f);
+		for (double[] t : trail) {
+			float h = (float) (0.04 * Math.min(1.0, t[6] / TRAIL_LIFE)); // shrinks as it fades
+			cube(buf, m, (float) (t[0] - cam.x), (float) (t[1] - cam.y), (float) (t[2] - cam.z), h,
+				(float) t[3] * light, (float) t[4] * light, (float) t[5] * light);
+		}
+		RenderSystem.setShader(GameRenderer::getPositionColorProgram);
+		RenderSystem.disableCull();
+		RenderSystem.disableBlend();
+		RenderSystem.enableDepthTest();
+		BufferRenderer.drawWithGlobalProgram(buf.end());
+		RenderSystem.enableCull();
+	}
+
+	/** A small cube with all six faces (the hand has no fixed camera direction to cull against). */
+	private static void cube(BufferBuilder buf, Matrix4f m, float cx, float cy, float cz, float h,
+			float cr, float cg, float cb) {
+		quad(buf, m, cx - h, cy + h, cz - h, cx + h, cy + h, cz - h, cx + h, cy + h, cz + h, cx - h, cy + h, cz + h, cr, cg, cb, 0.5f);
+		quad(buf, m, cx - h, cy - h, cz - h, cx + h, cy - h, cz - h, cx + h, cy - h, cz + h, cx - h, cy - h, cz + h, cr, cg, cb, 1.0f);
+		quad(buf, m, cx - h, cy - h, cz - h, cx - h, cy + h, cz - h, cx - h, cy + h, cz + h, cx - h, cy - h, cz + h, cr, cg, cb, 0.7f);
+		quad(buf, m, cx + h, cy - h, cz - h, cx + h, cy + h, cz - h, cx + h, cy + h, cz + h, cx + h, cy - h, cz + h, cr, cg, cb, 0.7f);
+		quad(buf, m, cx - h, cy - h, cz - h, cx + h, cy - h, cz - h, cx + h, cy + h, cz - h, cx - h, cy + h, cz - h, cr, cg, cb, 0.85f);
+		quad(buf, m, cx - h, cy - h, cz + h, cx + h, cy - h, cz + h, cx + h, cy + h, cz + h, cx - h, cy + h, cz + h, cr, cg, cb, 0.85f);
+	}
+
 	// ---------------------------------------------------------------- render
 
 	private boolean solid() {
-		return form == Form.DISGUISE && disguise != null && cell != null && settle >= SETTLE_TICKS && melt <= 0f && possessedId == -1;
+		return eff == Form.DISGUISE && disguise != null && cell != null && settle >= SETTLE_TICKS && melt <= 0f;
 	}
 
 	/**
@@ -1120,9 +1714,11 @@ public final class ParticleSwarm {
 		if (mc.world == null) return;
 		drawAnchor(mc, matrices, consumers, cam);
 		drawCopies(matrices, cam);
+		drawTrails(matrices, cam);
 		if (firstPerson || !haveForm) return;
 		if (!solid()) {
 			drawParticles(matrices, cam, mc.getRenderTickCounter().getTickDelta(false));
+			drawHeldInWorld(mc, matrices, consumers, cam, mc.getRenderTickCounter().getTickDelta(false));
 			return;
 		}
 		drawRealBlock(mc, matrices, consumers, cam, disguise, cell, 0.0);
