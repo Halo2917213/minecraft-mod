@@ -19,6 +19,9 @@ import net.minecraft.client.util.InputUtil;
 import net.minecraft.client.util.SkinTextures;
 import net.minecraft.client.util.math.MatrixStack;
 import net.minecraft.entity.EntityPose;
+import net.minecraft.entity.attribute.EntityAttributeInstance;
+import net.minecraft.entity.attribute.EntityAttributeModifier;
+import net.minecraft.entity.attribute.EntityAttributes;
 import net.minecraft.item.BlockItem;
 import net.minecraft.item.ItemStack;
 import net.minecraft.registry.tag.FluidTags;
@@ -90,6 +93,9 @@ public final class ParticleSwarm {
 	private boolean jWas, kWas;          // J / K were held last tick
 	private boolean bWas, vWas;          // B (teleport) / V (dash) were held last tick
 	private int actionCooldown;          // ticks before the next dash or teleport
+	private static final Identifier HEALTH_ID = Identifier.of("particleform", "pixel_health");
+	private int appliedSteps;            // how many blocks the health cut was last set for
+	private int healthTick;
 	private boolean wasGround = true;    // for the ground slam
 	private float airMin;                // fastest fall speed since you left the ground
 
@@ -385,6 +391,7 @@ public final class ParticleSwarm {
 		jWas = jDown;
 		kWas = kDown;
 		if (actionCooldown > 0) actionCooldown--;
+		updateHealth(mc);
 
 		boolean bDown = mc.currentScreen == null && InputUtil.isKeyPressed(window, GLFW.GLFW_KEY_B);
 		boolean bPressed = bDown && !bWas;
@@ -418,7 +425,30 @@ public final class ParticleSwarm {
 		anchorStates.add(disguise);
 		anchorPositions.add(here);
 		int left = 100 - anchorPositions.size() * 100 / BLOCK_STEPS;
-		p.sendMessage(Text.literal("Block left behind - " + left + "% pixels left (K recalls all)"), true);
+		p.sendMessage(Text.literal("Block left behind - " + left + "% pixels and health left (K recalls all)"), true);
+	}
+
+	/** Fewer pixels, less health: each block you leave behind takes 20% of your maximum health. Single player only. */
+	private void updateHealth(MinecraftClient mc) {
+		final int steps = anchorPositions.size();
+		boolean refresh = ++healthTick % 40 == 0; // also fixes it after dying
+		if (steps == appliedSteps && !refresh) return;
+		appliedSteps = steps;
+		MinecraftServer server = mc.getServer();
+		if (server == null || mc.player == null) return;
+		java.util.UUID id = mc.player.getUuid();
+		server.execute(() -> {
+			ServerPlayerEntity sp = server.getPlayerManager().getPlayer(id);
+			if (sp == null) return;
+			EntityAttributeInstance inst = sp.getAttributeInstance(EntityAttributes.GENERIC_MAX_HEALTH);
+			if (inst == null) return;
+			inst.removeModifier(HEALTH_ID);
+			if (steps > 0) {
+				inst.addTemporaryModifier(new EntityAttributeModifier(HEALTH_ID, -0.2 * steps,
+					EntityAttributeModifier.Operation.ADD_MULTIPLIED_TOTAL));
+			}
+			if (sp.getHealth() > sp.getMaxHealth()) sp.setHealth(sp.getMaxHealth());
+		});
 	}
 
 	/** B: look towards one of your blocks and press B to turn to pixels and reappear there. Single player only. */
