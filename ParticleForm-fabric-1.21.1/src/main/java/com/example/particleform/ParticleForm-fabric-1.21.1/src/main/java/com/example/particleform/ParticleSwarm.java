@@ -174,33 +174,102 @@ public final class ParticleSwarm {
 	private int mimicTicks;              // ticks left of that wrapping before you take its shape
 	private float mimicW, mimicH;        // the mob's size
 	private final float[] mimicR = new float[MAX], mimicG = new float[MAX], mimicB = new float[MAX];
-	private boolean mimicPig;            // pigs get a proper pig shape; other mobs get a box for now
+	private MobModel mimicModel;         // mobs I know the shape of get that shape; other mobs get a box
 	private boolean mWas;
 
+	// ---- survival flight: 15 seconds of flight uses up your pixels, 5 seconds brings them back ----
+	private static final int FLIGHT_TICKS = 300;
+	private static final int REGEN_TICKS = 100;
+	private float flightLoss;            // 0 = all pixels, 1 = none left
+	private boolean flightExhausted;     // out of pixels: no flying until they are all back
+	private long lossStamp = -1;
+
 	/**
-	 * The pig's body parts in model pixels (x sideways, y down, z backwards, feet at y = 24):
-	 * x0, y0, z0, x1, y1, z1, texture u, texture v, texture box width, height, depth, leg swing (+1 / -1), leg pivot z.
+	 * A mob's body parts in model pixels (x sideways, y down, z backwards, feet at y = 24). Each part is:
+	 * x0, y0, z0, x1, y1, z1, texture u, texture v, texture box width, height, depth,
+	 * swing (+1 / -1 for a leg or arm that swings, 0 for none), pivot y, pivot z, fixed angle in radians.
 	 */
-	private static final double[][] PIG_PARTS = {
-		{-4, 8, -14, 4, 16, -6, 0, 0, 8, 8, 8, 0, 0},      // head
-		{-2, 12, -15, 2, 15, -14, 16, 16, 4, 3, 1, 0, 0},  // snout
-		{-5, 10, -8, 5, 18, 8, 28, 8, 10, 16, 8, 0, 0},    // body
-		{-5, 18, 5, -1, 24, 9, 0, 16, 4, 6, 4, 1, 7},      // back legs
-		{1, 18, 5, 5, 24, 9, 0, 16, 4, 6, 4, -1, 7},
-		{-5, 18, -7, -1, 24, -3, 0, 16, 4, 6, 4, -1, -5},  // front legs
-		{1, 18, -7, 5, 24, -3, 0, 16, 4, 6, 4, 1, -5}
-	};
-	private static final double[] PIG_CUM = new double[PIG_PARTS.length];
-	private static final double PIG_TOTAL;
-	static {
-		double sum = 0;
-		for (int k = 0; k < PIG_PARTS.length; k++) {
-			double[] q = PIG_PARTS[k];
-			double sx = q[3] - q[0], sy = q[4] - q[1], sz = q[5] - q[2];
-			sum += 2 * (sx * sy + sx * sz + sy * sz);
-			PIG_CUM[k] = sum;
+	private static final class MobModel {
+		final double[][] parts;
+		final double[] cum;
+		final double total;
+
+		MobModel(double[][] parts) {
+			this.parts = parts;
+			this.cum = new double[parts.length];
+			double sum = 0;
+			for (int k = 0; k < parts.length; k++) {
+				double[] q = parts[k];
+				double sx = q[3] - q[0], sy = q[4] - q[1], sz = q[5] - q[2];
+				sum += 2 * (sx * sy + sx * sz + sy * sz);
+				cum[k] = sum;
+			}
+			this.total = sum;
 		}
-		PIG_TOTAL = sum;
+
+		/** Which part a particle belongs to, in proportion to the part's surface area. */
+		int part(int i) {
+			double t = ((i * 0.414214) % 1.0) * total;
+			for (int k = 0; k < cum.length; k++) if (t < cum[k]) return k;
+			return cum.length - 1;
+		}
+	}
+
+	private static final MobModel PIG = new MobModel(new double[][] {
+		{-4, 8, -14, 4, 16, -6, 0, 0, 8, 8, 8, 0, 0, 0, 0},       // head
+		{-2, 12, -15, 2, 15, -14, 16, 16, 4, 3, 1, 0, 0, 0, 0},   // snout
+		{-5, 10, -8, 5, 18, 8, 28, 8, 10, 16, 8, 0, 0, 0, 0},     // body
+		{-5, 18, 5, -1, 24, 9, 0, 16, 4, 6, 4, 1, 18, 7, 0},      // back legs
+		{1, 18, 5, 5, 24, 9, 0, 16, 4, 6, 4, -1, 18, 7, 0},
+		{-5, 18, -7, -1, 24, -3, 0, 16, 4, 6, 4, -1, 18, -5, 0},  // front legs
+		{1, 18, -7, 5, 24, -3, 0, 16, 4, 6, 4, 1, 18, -5, 0}
+	});
+
+	private static final MobModel COW = new MobModel(new double[][] {
+		{-4, 0, -14, 4, 8, -8, 0, 0, 8, 8, 6, 0, 0, 0, 0},        // head
+		{-6, 2, -8, 6, 12, 10, 18, 4, 12, 18, 10, 0, 0, 0, 0},    // body
+		{-6, 12, 5, -2, 24, 9, 0, 16, 4, 12, 4, 1, 12, 7, 0},     // back legs
+		{2, 12, 5, 6, 24, 9, 0, 16, 4, 12, 4, -1, 12, 7, 0},
+		{-6, 12, -8, -2, 24, -4, 0, 16, 4, 12, 4, -1, 12, -6, 0}, // front legs
+		{2, 12, -8, 6, 24, -4, 0, 16, 4, 12, 4, 1, 12, -6, 0}
+	});
+
+	private static final MobModel CREEPER = new MobModel(new double[][] {
+		{-4, -2, -4, 4, 6, 4, 0, 0, 8, 8, 8, 0, 0, 0, 0},         // head
+		{-4, 6, -2, 4, 18, 2, 16, 16, 8, 12, 4, 0, 0, 0, 0},      // body
+		{-4, 18, 2, 0, 24, 6, 0, 16, 4, 6, 4, 1, 18, 4, 0},       // back feet
+		{0, 18, 2, 4, 24, 6, 0, 16, 4, 6, 4, -1, 18, 4, 0},
+		{-4, 18, -6, 0, 24, -2, 0, 16, 4, 6, 4, -1, 18, -4, 0},   // front feet
+		{0, 18, -6, 4, 24, -2, 0, 16, 4, 6, 4, 1, 18, -4, 0}
+	});
+
+	/** Zombies and husks: arms held straight out in front. */
+	private static final MobModel ZOMBIE = new MobModel(new double[][] {
+		{-4, -8, -4, 4, 0, 4, 0, 0, 8, 8, 8, 0, 0, 0, 0},         // head
+		{-4, 0, -2, 4, 12, 2, 16, 16, 8, 12, 4, 0, 0, 0, 0},      // body
+		{-8, 0, -2, -4, 12, 2, 40, 16, 4, 12, 4, 0, 2, 0, -1.5708},  // arms
+		{4, 0, -2, 8, 12, 2, 40, 16, 4, 12, 4, 0, 2, 0, -1.5708},
+		{-4, 12, -2, 0, 24, 2, 0, 16, 4, 12, 4, 1, 12, 0, 0},     // legs
+		{0, 12, -2, 4, 24, 2, 0, 16, 4, 12, 4, -1, 12, 0, 0}
+	});
+
+	/** Skeletons: arms hang down and swing as they walk. */
+	private static final MobModel SKELETON = new MobModel(new double[][] {
+		{-4, -8, -4, 4, 0, 4, 0, 0, 8, 8, 8, 0, 0, 0, 0},
+		{-4, 0, -2, 4, 12, 2, 16, 16, 8, 12, 4, 0, 0, 0, 0},
+		{-8, 0, -2, -4, 12, 2, 40, 16, 4, 12, 4, -1, 2, 0, 0},
+		{4, 0, -2, 8, 12, 2, 40, 16, 4, 12, 4, 1, 2, 0, 0},
+		{-4, 12, -2, 0, 24, 2, 0, 16, 4, 12, 4, 1, 12, 0, 0},
+		{0, 12, -2, 4, 24, 2, 0, 16, 4, 12, 4, -1, 12, 0, 0}
+	});
+
+	private static MobModel modelFor(EntityType<?> type) {
+		if (type == EntityType.PIG) return PIG;
+		if (type == EntityType.COW) return COW;
+		if (type == EntityType.CREEPER) return CREEPER;
+		if (type == EntityType.ZOMBIE || type == EntityType.HUSK) return ZOMBIE;
+		if (type == EntityType.SKELETON) return SKELETON;
+		return null;
 	}
 
 	private boolean jWas, kWas;          // J / K were held last tick
@@ -225,13 +294,17 @@ public final class ParticleSwarm {
 
 	/** True when anything needs updating each tick. */
 	public boolean busy() {
-		return form != Form.HUMAN || haveForm || !anchorPositions.isEmpty() || !copies.isEmpty() || !trail.isEmpty();
+		return form != Form.HUMAN || haveForm || !anchorPositions.isEmpty() || !copies.isEmpty() || !trail.isEmpty()
+			|| flightLoss > 0f;
 	}
 
 	public void reset() {
 		form = Form.HUMAN;
 		eff = Form.HUMAN;
 		grantedFlight = false;
+		flightLoss = 0f;
+		flightExhausted = false;
+		lossStamp = -1;
 		anchorStates.clear();
 		anchorPositions.clear();
 		anchorSolid.clear();
@@ -310,7 +383,7 @@ public final class ParticleSwarm {
 	public void updateFlight(MinecraftClient mc, ClientPlayerEntity p) {
 		MinecraftServer server = mc.getServer();
 		if (server == null) return;
-		boolean want = form == Form.SWARM;
+		boolean want = form == Form.SWARM && !flightExhausted;
 		if (!want && !grantedFlight) return;
 		java.util.UUID id = p.getUuid();
 		server.execute(() -> {
@@ -729,14 +802,14 @@ public final class ParticleSwarm {
 			return;
 		}
 		int count = 0;
-		for (int i = 0; i < active; i++) if (!isAway(i) && sz[i] >= 0.02f) count++;
+		for (int i = 0; i < active; i++) if (!isAway(i) && !isLost(i) && sz[i] >= 0.02f) count++;
 		Copy c = new Copy();
 		c.n = count;
 		c.x = new double[count]; c.y = new double[count]; c.z = new double[count];
 		c.r = new float[count]; c.g = new float[count]; c.b = new float[count]; c.size = new float[count];
 		int j = 0;
 		for (int i = 0; i < active; i++) {
-			if (isAway(i) || sz[i] < 0.02f) continue;
+			if (isAway(i) || isLost(i) || sz[i] < 0.02f) continue;
 			c.x[j] = x[i]; c.y[j] = y[i]; c.z[j] = z[i];
 			c.r[j] = r[i]; c.g[j] = g[i]; c.b[j] = b[i];
 			c.size[j] = sz[i];
@@ -807,11 +880,11 @@ public final class ParticleSwarm {
 				}
 			}
 		}
-		mimicPig = e.getType() == EntityType.PIG;
+		mimicModel = modelFor(e.getType());
 		for (int i = 0; i < MAX; i++) {
-			if (mimicPig && img != null) {
-				// each part of the pig takes colours from its own area of the texture
-				double[] q = PIG_PARTS[pigPart(i)];
+			if (mimicModel != null && img != null) {
+				// each part of the mob takes colours from its own area of the texture
+				double[] q = mimicModel.parts[mimicModel.part(i)];
 				int u0 = (int) q[6], v0 = (int) q[7];
 				int rw = (int) (2 * (q[8] + q[10])), rh = (int) (q[10] + q[9]);
 				float cr = 0.93f, cg = 0.6f, cb = 0.6f;
@@ -849,8 +922,8 @@ public final class ParticleSwarm {
 	private void mimicTargets(MinecraftClient mc, ClientPlayerEntity p, int n) {
 		Entity e = mimicTicks > 0 ? mc.world.getEntityById(mimicId) : null;
 		if (mimicTicks > 0) mimicTicks--;
-		if (e == null && mimicPig) {
-			pigTargets(p, n);
+		if (e == null && mimicModel != null) {
+			modelTargets(p, n);
 			return;
 		}
 		Box b;
@@ -863,24 +936,18 @@ public final class ParticleSwarm {
 		shellTargets(b.expand(0.03), n);
 	}
 
-	/** Which pig part a particle belongs to, in proportion to the part's surface area. */
-	private static int pigPart(int i) {
-		double t = ((i * 0.414214) % 1.0) * PIG_TOTAL;
-		for (int k = 0; k < PIG_CUM.length; k++) if (t < PIG_CUM[k]) return k;
-		return PIG_CUM.length - 1;
-	}
-
-	/** Builds a pig out of your pixels where you stand, facing the way your body faces. */
-	private void pigTargets(ClientPlayerEntity p, int n) {
+	/** Builds the mob out of your pixels where you stand, facing the way your body faces. */
+	private void modelTargets(ClientPlayerEntity p, int n) {
+		MobModel m = mimicModel;
 		double yaw = Math.toRadians(p.bodyYaw);
 		double fx = -Math.sin(yaw), fz = Math.cos(yaw);
 		double rx = -Math.cos(yaw), rz = -Math.sin(yaw);
 		float lp = p.limbAnimator.getPos();
 		float ls = Math.min(1f, p.limbAnimator.getSpeed());
-		double swing = MathHelper.cos(lp * 0.6662f) * 1.0 * ls;
-		float size = (float) Math.max(0.9, Math.sqrt(PIG_TOTAL / n) * 1.25);
+		double swing = MathHelper.cos(lp * 0.6662f) * ls;
+		float size = (float) Math.max(0.9, Math.sqrt(m.total / n) * 1.25);
 		for (int i = 0; i < n; i++) {
-			double[] q = PIG_PARTS[pigPart(i)];
+			double[] q = m.parts[m.part(i)];
 			double sx = q[3] - q[0], sy = q[4] - q[1], sz = q[5] - q[2];
 			double ax = sy * sz, ay = sx * sz, az = sx * sy;
 			double f = ((i * 0.236068) % 1.0) * (ax + ay + az);
@@ -893,15 +960,16 @@ public final class ParticleSwarm {
 			} else { // front and back
 				mz = (i % 2 == 0) ? q[2] : q[5]; mx = q[0] + u * sx; my = q[1] + v * sy;
 			}
-			if (q[11] != 0) { // legs swing about the hip while you walk
-				double a = swing * q[11] * 0.8, c = Math.cos(a), sn = Math.sin(a);
-				double dy = my - 18, dz = mz - q[12];
-				my = 18 + dy * c - dz * sn;
-				mz = q[12] + dz * c + dy * sn;
+			double angle = swing * q[11] * 0.8 + q[14]; // legs and arms swing about their joint
+			if (angle != 0) {
+				double c = Math.cos(angle), sn = Math.sin(angle);
+				double dy = my - q[12], dz = mz - q[13];
+				my = q[12] + dy * c - dz * sn;
+				mz = q[13] + dz * c + dy * sn;
 			}
-			tx[i] = p.getX() + rx * (mx / 16.0) + fx * (-mz / 16.0);
+			tx[i] = p.getX() + rx * (mx / 16.0) + fx * (mz / 16.0);
 			ty[i] = p.getY() + (24.0 - my) / 16.0;
-			tz[i] = p.getZ() + rz * (mx / 16.0) + fz * (-mz / 16.0);
+			tz[i] = p.getZ() + rz * (mx / 16.0) + fz * (mz / 16.0);
 			tsz[i] = size;
 		}
 	}
@@ -969,7 +1037,36 @@ public final class ParticleSwarm {
 
 	// ------------------------------------------------------------------ tick
 
+	/** In survival, flying uses up your pixels. They come back when you stop, and you cannot fly with none left. */
+	private void updateFlightLoss(MinecraftClient mc, ClientPlayerEntity p) {
+		long now = mc.world.getTime();
+		int dt = lossStamp < 0 ? 1 : (int) Math.max(1, Math.min(now - lossStamp, 2000));
+		lossStamp = now;
+		if (p.isCreative() || p.isSpectator()) {
+			flightLoss = 0f;
+			flightExhausted = false;
+			return;
+		}
+		if (form == Form.SWARM && p.getAbilities().flying) {
+			flightLoss = Math.min(1f, flightLoss + dt / (float) FLIGHT_TICKS);
+			if (flightLoss >= 1f && !flightExhausted) {
+				flightExhausted = true;
+				p.sendMessage(Text.literal("Out of pixels - they are coming back"), true);
+			}
+		} else {
+			flightLoss = Math.max(0f, flightLoss - dt / (float) REGEN_TICKS);
+			if (flightLoss <= 0f) flightExhausted = false;
+		}
+	}
+
+	/** True while this particle has been used up by flying. */
+	private boolean isLost(int i) {
+		return flightLoss > 0f && ((i * 61) % 100) < flightLoss * 100f;
+	}
+
 	public void tick(MinecraftClient mc, ClientPlayerEntity p) {
+		updateFlightLoss(mc, p);
+		updateFlight(mc, p);
 		updateTrails(mc, p);
 		if (form == Form.HUMAN && (returning <= 0 || --returning <= 0)) {
 			eff = Form.HUMAN;
@@ -1894,7 +1991,7 @@ public final class ParticleSwarm {
 		for (int k = 0; k < 4; k++) buf.vertex(m, 0f, 0f, 0f).color(0f, 0f, 0f, 1f);
 
 		for (int i = 0; i < active; i++) {
-			if (isAway(i)) continue; // these pixels are out in the blocks you left behind
+			if (isAway(i) || isLost(i)) continue; // out in blocks you left behind, or used up by flying
 			if (sz[i] < 0.02f) continue;
 			float cx = (float) (ox[i] + (x[i] - ox[i]) * delta - cam.x);
 			float cy = (float) (oy[i] + (y[i] - oy[i]) * delta - cam.y);
