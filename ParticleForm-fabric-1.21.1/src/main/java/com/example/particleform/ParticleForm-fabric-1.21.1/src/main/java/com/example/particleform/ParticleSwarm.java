@@ -95,6 +95,7 @@ public final class ParticleSwarm {
 	private final java.util.List<BlockPos> anchorPositions = new java.util.ArrayList<>();
 	/** Per block: [0] = 0 waiting for you to step away, 1 placing, 2 a real solid block in the world, 3 visual only. */
 	private final java.util.List<int[]> anchorSolid = new java.util.ArrayList<>();
+	private static final int SLAM_TICKS = 18;
 	private int slamTimer;               // ticks left of the scatter after a ground slam
 
 	// ---- pixel copies (N) ----
@@ -631,17 +632,18 @@ public final class ParticleSwarm {
 		}
 	}
 
-	/** Landing hard in Swarm form scatters the pixels in every direction. They drift for a moment, then reform. */
+	/** Landing hard in Swarm form splats the pixels across the ground. They stay scattered there, then reform. */
 	private void slam(int n, float fallSpeed) {
-		float power = Math.min(1.8f, 0.7f + fallSpeed * 0.7f);
+		float power = Math.min(1.5f, 0.6f + fallSpeed * 0.6f);
 		for (int i = 0; i < n; i++) {
 			double a = i * 2.399963;
-			float ring = 0.5f + rng.nextFloat();
-			vx[i] += (float) Math.cos(a) * power * ring * 0.8f + (rng.nextFloat() - .5f) * power;
-			vz[i] += (float) Math.sin(a) * power * ring * 0.8f + (rng.nextFloat() - .5f) * power;
-			vy[i] += 0.15f + rng.nextFloat() * 0.35f * power;
+			float ring = 0.3f + rng.nextFloat() * 0.7f;
+			// mostly random sideways scatter, only a little push outwards, and almost nothing upwards
+			vx[i] += (float) Math.cos(a) * power * ring * 0.45f + (rng.nextFloat() - .5f) * power * 1.3f;
+			vz[i] += (float) Math.sin(a) * power * ring * 0.45f + (rng.nextFloat() - .5f) * power * 1.3f;
+			vy[i] += 0.02f + rng.nextFloat() * 0.06f;
 		}
-		slamTimer = 14; // the spring is weak at first, so they stay scattered before coming back together
+		slamTimer = SLAM_TICKS;
 	}
 
 	// ------------------------------------------------------------------ tick
@@ -705,6 +707,11 @@ public final class ParticleSwarm {
 			for (int i = 0; i < n; i++) tsz[i] = body.size[bodyOrder[i]] * 0.95f;
 		}
 
+		// just after a slam the pixels lie flat on the ground, then rise back into shape
+		if (slamTimer > 8 && form == Form.SWARM) {
+			for (int i = 0; i < n; i++) ty[i] = py + 0.02 + ((i * 0.618034) % 1.0) * 0.05;
+		}
+
 		// hold sneak in block form to melt into a puddle; let go to rebuild
 		boolean blockForm = form == Form.CUBE || form == Form.DISGUISE;
 		if (blockForm && p.isSneaking() && p.isOnGround()) melt = Math.min(1f, melt + 0.04f);
@@ -757,7 +764,7 @@ public final class ParticleSwarm {
 		lastX = px; lastY = py; lastZ = pz; hasLast = true;
 
 		if (slamTimer > 0) slamTimer--;
-		float stiff = slamTimer > 0 ? STIFF * (0.12f + 0.88f * (1f - slamTimer / 14f)) : STIFF;
+		float stiff = slamTimer > 0 ? STIFF * (0.12f + 0.88f * (1f - slamTimer / (float) SLAM_TICKS)) : STIFF;
 		float jitter = boat ? 0.003f : form == Form.SWARM ? 0.014f : form == Form.CUBE ? 0.006f : 0f;
 
 		for (int i = 0; i < n; i++) {
