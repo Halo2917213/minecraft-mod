@@ -1,3 +1,4 @@
+
 name: build
 on:
   push:
@@ -15,7 +16,8 @@ jobs:
         with:
           gradle-version: 8.10.2
       - run: gradle build
+        working-directory: ParticleForm-fabric-1.21.1
       - uses: actions/upload-artifact@v4
         with:
           name: particleform-jar
-          path: build/libs/particleform-1.0.0.jar
+          path: ParticleForm-fabric-1.21.1/build/libs/particleform-1.0.0.jar
