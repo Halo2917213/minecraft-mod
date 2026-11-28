@@ -95,7 +95,7 @@ public final class ParticleSwarm {
 	private final java.util.List<BlockPos> anchorPositions = new java.util.ArrayList<>();
 	/** Per block: [0] = 0 waiting for you to step away, 1 placing, 2 a real solid block in the world, 3 visual only. */
 	private final java.util.List<int[]> anchorSolid = new java.util.ArrayList<>();
-	private static final int SLAM_TICKS = 18;
+	private static final int SLAM_TICKS = 26;
 	private int slamTimer;               // ticks left of the scatter after a ground slam
 
 	// ---- pixel copies (N) ----
@@ -632,16 +632,15 @@ public final class ParticleSwarm {
 		}
 	}
 
-	/** Landing hard in Swarm form splats the pixels across the ground. They stay scattered there, then reform. */
-	private void slam(int n, float fallSpeed) {
-		float power = Math.min(1.5f, 0.6f + fallSpeed * 0.6f);
+	/** Landing hard in Swarm form turns everything below your torso to water: it spreads outwards, then pulls back. */
+	private void slam(int n, float fallSpeed, double py) {
+		float power = Math.min(1.2f, 0.4f + fallSpeed * 0.4f);
 		for (int i = 0; i < n; i++) {
+			if (ty[i] - py >= 0.75) continue; // head and torso stay up
 			double a = i * 2.399963;
-			float ring = 0.3f + rng.nextFloat() * 0.7f;
-			// mostly random sideways scatter, only a little push outwards, and almost nothing upwards
-			vx[i] += (float) Math.cos(a) * power * ring * 0.45f + (rng.nextFloat() - .5f) * power * 1.3f;
-			vz[i] += (float) Math.sin(a) * power * ring * 0.45f + (rng.nextFloat() - .5f) * power * 1.3f;
-			vy[i] += 0.02f + rng.nextFloat() * 0.06f;
+			float push = power * (0.3f + rng.nextFloat() * 0.5f);
+			vx[i] += (float) Math.cos(a) * push;
+			vz[i] += (float) Math.sin(a) * push;
 		}
 		slamTimer = SLAM_TICKS;
 	}
@@ -707,9 +706,20 @@ public final class ParticleSwarm {
 			for (int i = 0; i < n; i++) tsz[i] = body.size[bodyOrder[i]] * 0.95f;
 		}
 
-		// just after a slam the pixels lie flat on the ground, then rise back into shape
-		if (slamTimer > 8 && form == Form.SWARM) {
-			for (int i = 0; i < n; i++) ty[i] = py + 0.02 + ((i * 0.618034) % 1.0) * 0.05;
+		// after a slam, everything below the torso runs outwards like water, then flows back
+		if (slamTimer > 0 && form == Form.SWARM) {
+			float prog = 1f - slamTimer / (float) SLAM_TICKS;
+			float spread = prog < 0.3f ? prog / 0.3f : prog > 0.7f ? (1f - prog) / 0.3f : 1f;
+			spread = spread * spread * (3f - 2f * spread);
+			for (int i = 0; i < n; i++) {
+				if (ty[i] - py >= 0.75) continue;
+				double ang = i * 2.399963;
+				double rad = Math.sqrt((i * 0.754877) % 1.0) * 1.4 * spread;
+				tx[i] = MathHelper.lerp(spread, tx[i], px + Math.cos(ang) * rad);
+				tz[i] = MathHelper.lerp(spread, tz[i], pz + Math.sin(ang) * rad);
+				double ripple = 0.03 + 0.03 * Math.sin(rad * 8.0 - slamTimer * 0.8) + ((i * 0.618034) % 1.0) * 0.04;
+				ty[i] = MathHelper.lerp(spread, ty[i], py + ripple);
+			}
 		}
 
 		// hold sneak in block form to melt into a puddle; let go to rebuild
@@ -757,14 +767,14 @@ public final class ParticleSwarm {
 		if (!onGround) {
 			airMin = Math.min(airMin, (float) fall);
 		} else {
-			if (!wasGround && airMin < -0.55f && form == Form.SWARM && !boat) slam(n, -airMin);
+			if (!wasGround && airMin < -0.55f && form == Form.SWARM && !boat) slam(n, -airMin, py);
 			airMin = 0f;
 		}
 		wasGround = onGround;
 		lastX = px; lastY = py; lastZ = pz; hasLast = true;
 
 		if (slamTimer > 0) slamTimer--;
-		float stiff = slamTimer > 0 ? STIFF * (0.12f + 0.88f * (1f - slamTimer / (float) SLAM_TICKS)) : STIFF;
+		float stiff = slamTimer > 0 ? STIFF * 0.7f : STIFF;
 		float jitter = boat ? 0.003f : form == Form.SWARM ? 0.014f : form == Form.CUBE ? 0.006f : 0f;
 
 		for (int i = 0; i < n; i++) {
