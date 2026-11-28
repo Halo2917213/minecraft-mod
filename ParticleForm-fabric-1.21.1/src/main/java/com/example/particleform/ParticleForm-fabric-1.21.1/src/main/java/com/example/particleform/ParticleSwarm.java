@@ -174,6 +174,8 @@ public final class ParticleSwarm {
 	private int mimicTicks;              // ticks left of that wrapping before you take its shape
 	private float mimicW, mimicH;        // the mob's size
 	private final float[] mimicR = new float[MAX], mimicG = new float[MAX], mimicB = new float[MAX];
+	private Entity mimicEntity;          // a spare copy of the mob, used to read its real model
+	private Identifier mimicTex;         // the mob's real texture
 	private boolean mimicGeneric;        // a guessed shape built from the mob's size, with colours from all of its texture
 	private MobModel mimicModel;         // mobs I know the shape of get that shape; other mobs get a box
 	private boolean mWas;
@@ -905,6 +907,13 @@ public final class ParticleSwarm {
 			ParticleFormClient.LOGGER.warn("Could not find the texture of {}", e.getType(), ex);
 		}
 		NativeImage img = tex == null ? null : armorImage(mc, tex);
+		mimicTex = tex;
+		mimicEntity = null;
+		try {
+			mimicEntity = e.getType().create(mc.world);
+		} catch (Exception ex) {
+			ParticleFormClient.LOGGER.warn("Could not make a copy of {}", e.getType(), ex);
+		}
 		int total = 0;
 		float[] pr = new float[0], pg = new float[0], pb = new float[0];
 		if (img != null) {
@@ -956,6 +965,7 @@ public final class ParticleSwarm {
 
 	/** Goes back to being a plain block. */
 	private void releasePossession() {
+		mimicEntity = null;
 		mimicActive = false;
 		mimicId = -1;
 		mimicTicks = 0;
@@ -965,6 +975,7 @@ public final class ParticleSwarm {
 	private void mimicTargets(MinecraftClient mc, ClientPlayerEntity p, int n) {
 		Entity e = mimicTicks > 0 ? mc.world.getEntityById(mimicId) : null;
 		if (mimicTicks > 0) mimicTicks--;
+		if (e == null && captureTargets(mc, p, n)) return;
 		if (e == null && mimicModel != null) {
 			modelTargets(p, n);
 			return;
@@ -977,6 +988,134 @@ public final class ParticleSwarm {
 			b = new Box(p.getX() - hw, p.getY(), p.getZ() - hw, p.getX() + hw, p.getY() + mimicH, p.getZ() + hw);
 		}
 		shellTargets(b.expand(0.03), n);
+	}
+
+	/** Records every flat face the mob's own model draws: four corners, each with a position and a texture spot. */
+	private static final class Capture implements VertexConsumer {
+		final java.util.ArrayList<float[]> verts = new java.util.ArrayList<>(); // x, y, z, u, v
+		private float[] cur;
+
+		@Override
+		public VertexConsumer vertex(float x, float y, float z) {
+			cur = new float[] {x, y, z, 0f, 0f};
+			verts.add(cur);
+			return this;
+		}
+
+		@Override
+		public VertexConsumer color(int red, int green, int blue, int alpha) {
+			return this;
+		}
+
+		@Override
+		public VertexConsumer texture(float u, float v) {
+			if (cur != null) {
+				cur[3] = u;
+				cur[4] = v;
+			}
+			return this;
+		}
+
+		@Override
+		public VertexConsumer overlay(int u, int v) {
+			return this;
+		}
+
+		@Override
+		public VertexConsumer light(int u, int v) {
+			return this;
+		}
+
+		@Override
+		public VertexConsumer normal(float x, float y, float z) {
+			return this;
+		}
+	}
+
+	/**
+	 * Lets the game draw a spare copy of the mob into a recorder instead of the screen. That gives the mob's real shape
+	 * (already walking and turned the way you are), and the real texture gives each pixel its colour.
+	 */
+	@SuppressWarnings({"unchecked", "rawtypes"})
+	private boolean captureTargets(MinecraftClient mc, ClientPlayerEntity p, int n) {
+		if (mimicEntity == null || mimicTex == null) return false;
+		try {
+			NativeImage img = armorImage(mc, mimicTex);
+			if (img == null) return false;
+			Entity me = mimicEntity;
+			me.setPosition(p.getX(), p.getY(), p.getZ());
+			me.setYaw(p.getYaw());
+			me.setPitch(p.getPitch());
+			me.prevPitch = p.getPitch();
+			if (me instanceof LivingEntity le) {
+				le.bodyYaw = p.bodyYaw;
+				le.prevBodyYaw = p.bodyYaw;
+				le.headYaw = p.headYaw;
+				le.prevHeadYaw = p.headYaw;
+				le.age = p.age;
+				le.limbAnimator.updateLimbs(p.limbAnimator.getSpeed(), 1f);
+			}
+			final Capture main = new Capture();
+			final boolean[] used = {false};
+			VertexConsumerProvider provider = layer -> {
+				if (!used[0]) {
+					used[0] = true;
+					return main; // the mob's own body comes first; armour, wool and held items are ignored
+				}
+				return new Capture();
+			};
+			var renderer = mc.getEntityRenderDispatcher().getRenderer(me);
+			((net.minecraft.client.render.entity.EntityRenderer) renderer).render(me, me.getYaw(), 1f, new MatrixStack(), provider, 15728880);
+
+			java.util.List<float[]> v = main.verts;
+			int quads = v.size() / 4;
+			if (quads < 4) return false;
+			double[] cum = new double[quads];
+			double sum = 0;
+			for (int k = 0; k < quads; k++) {
+				float[] a = v.get(4 * k), b2 = v.get(4 * k + 1), c = v.get(4 * k + 2), d = v.get(4 * k + 3);
+				double d1x = c[0] - a[0], d1y = c[1] - a[1], d1z = c[2] - a[2];
+				double d2x = d[0] - b2[0], d2y = d[1] - b2[1], d2z = d[2] - b2[2];
+				double cx = d1y * d2z - d1z * d2y, cy = d1z * d2x - d1x * d2z, cz = d1x * d2y - d1y * d2x;
+				sum += 0.5 * Math.sqrt(cx * cx + cy * cy + cz * cz);
+				cum[k] = sum;
+			}
+			if (sum < 1e-4) return false;
+			float size = (float) Math.min(6.0, Math.max(0.9, Math.sqrt(sum * 256.0 / n) * 1.25));
+			int w = img.getWidth(), h = img.getHeight();
+			for (int i = 0; i < n; i++) {
+				double target = ((i * 0.414214) % 1.0) * sum;
+				int lo = 0, hi = quads - 1;
+				while (lo < hi) {
+					int mid = (lo + hi) >>> 1;
+					if (cum[mid] < target) lo = mid + 1;
+					else hi = mid;
+				}
+				float[] a = v.get(4 * lo), b2 = v.get(4 * lo + 1), c = v.get(4 * lo + 2), d = v.get(4 * lo + 3);
+				double s1 = (i * 0.618034) % 1.0, t1 = (i * 0.754877) % 1.0;
+				double w0 = (1 - s1) * (1 - t1), w1 = s1 * (1 - t1), w2 = s1 * t1, w3 = (1 - s1) * t1;
+				tx[i] = p.getX() + w0 * a[0] + w1 * b2[0] + w2 * c[0] + w3 * d[0];
+				ty[i] = p.getY() + w0 * a[1] + w1 * b2[1] + w2 * c[1] + w3 * d[1];
+				tz[i] = p.getZ() + w0 * a[2] + w1 * b2[2] + w2 * c[2] + w3 * d[2];
+				double u = w0 * a[3] + w1 * b2[3] + w2 * c[3] + w3 * d[3];
+				double vv = w0 * a[4] + w1 * b2[4] + w2 * c[4] + w3 * d[4];
+				int tu = MathHelper.clamp((int) (u * w), 0, w - 1), tv = MathHelper.clamp((int) (vv * h), 0, h - 1);
+				int col = img.getColor(tu, tv); // ABGR
+				if ((col >>> 24) < 128) {
+					tsz[i] = 0f; // a see-through spot of the texture
+				} else {
+					mimicR[i] = (col & 255) / 255f;
+					mimicG[i] = ((col >> 8) & 255) / 255f;
+					mimicB[i] = ((col >> 16) & 255) / 255f;
+					tsz[i] = size;
+				}
+			}
+			return true;
+		} catch (Exception ex) {
+			ParticleFormClient.LOGGER.warn("Could not read the mob's model, using a simple shape instead", ex);
+			mimicEntity = null;
+			return false;
+		}
 	}
 
 	/** Builds the mob out of your pixels where you stand, facing the way your body faces. */
