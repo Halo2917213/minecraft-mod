@@ -88,6 +88,10 @@ public final class ParticleSwarm {
 	private final java.util.List<BlockState> anchorStates = new java.util.ArrayList<>(); // blocks left behind, in order
 	private final java.util.List<BlockPos> anchorPositions = new java.util.ArrayList<>();
 	private boolean jWas, kWas;          // J / K were held last tick
+	private boolean bWas, vWas;          // B (teleport) / V (dash) were held last tick
+	private int actionCooldown;          // ticks before the next dash or teleport
+	private boolean wasGround = true;    // for the ground slam
+	private float airMin;                // fastest fall speed since you left the ground
 
 	/** True while particles (or a disguise) are showing, so the normal player model should be hidden. */
 	public boolean hasForm() {
@@ -380,6 +384,15 @@ public final class ParticleSwarm {
 		boolean kPressed = kDown && !kWas;
 		jWas = jDown;
 		kWas = kDown;
+		if (actionCooldown > 0) actionCooldown--;
+
+		boolean bDown = mc.currentScreen == null && InputUtil.isKeyPressed(window, GLFW.GLFW_KEY_B);
+		boolean bPressed = bDown && !bWas;
+		bWas = bDown;
+		if (bPressed) {
+			teleport(mc, p);
+			return;
+		}
 
 		if (kPressed) {
 			if (anchorPositions.isEmpty()) p.sendMessage(Text.literal("No blocks to recall"), true);
@@ -408,6 +421,85 @@ public final class ParticleSwarm {
 		p.sendMessage(Text.literal("Block left behind - " + left + "% pixels left (K recalls all)"), true);
 	}
 
+	/** B: look towards one of your blocks and press B to turn to pixels and reappear there. Single player only. */
+	private void teleport(MinecraftClient mc, ClientPlayerEntity p) {
+		if (anchorPositions.isEmpty()) {
+			p.sendMessage(Text.literal("No blocks to teleport to (J leaves one)"), true);
+			return;
+		}
+		MinecraftServer server = mc.getServer();
+		if (server == null) {
+			p.sendMessage(Text.literal("Teleport works in single player only"), true);
+			return;
+		}
+		if (actionCooldown > 0) return;
+		Vec3d look = p.getRotationVec(1f);
+		Vec3d eye = p.getEyePos();
+		int best = -1;
+		double bestDot = 0.3;
+		for (int k = 0; k < anchorPositions.size(); k++) {
+			BlockPos c = anchorPositions.get(k);
+			Vec3d d = new Vec3d(c.getX() + 0.5 - eye.x, c.getY() + 0.5 - eye.y, c.getZ() + 0.5 - eye.z);
+			double len = d.length();
+			if (len < 1.0) continue;
+			double dot = d.dotProduct(look) / len;
+			if (dot > bestDot) {
+				bestDot = dot;
+				best = k;
+			}
+		}
+		if (best < 0) {
+			p.sendMessage(Text.literal("Look towards one of your blocks, then press B"), true);
+			return;
+		}
+		BlockPos target = anchorPositions.get(best);
+		final double tx2 = target.getX() + 0.5, ty2 = target.getY(), tz2 = target.getZ() + 0.5;
+		java.util.UUID id = p.getUuid();
+		server.execute(() -> {
+			ServerPlayerEntity sp = server.getPlayerManager().getPlayer(id);
+			if (sp == null) return;
+			sp.requestTeleport(tx2, ty2, tz2);
+			sp.fallDistance = 0f;
+		});
+		scatter(0.7f);
+		actionCooldown = 20;
+		p.sendMessage(Text.literal("Teleported"), true);
+	}
+
+	/** V: scatter into pixels and dash forward. */
+	private void dashKey(MinecraftClient mc, ClientPlayerEntity p) {
+		boolean down = mc.currentScreen == null && InputUtil.isKeyPressed(mc.getWindow().getHandle(), GLFW.GLFW_KEY_V);
+		boolean pressed = down && !vWas;
+		vWas = down;
+		if (!pressed || actionCooldown > 0 || active == 0) return;
+		scatter(1.1f);
+		double yaw = Math.toRadians(p.getYaw());
+		Vec3d v = p.getVelocity();
+		p.setVelocity(v.x - Math.sin(yaw) * 1.2, Math.max(v.y, 0.12), v.z + Math.cos(yaw) * 1.2);
+		actionCooldown = 25;
+	}
+
+	/** Kicks every pixel in a random direction. The spring pulls them back, so you re-form. */
+	private void scatter(float power) {
+		for (int i = 0; i < active; i++) {
+			vx[i] += (rng.nextFloat() - .5f) * power;
+			vy[i] += (rng.nextFloat() - .5f) * power;
+			vz[i] += (rng.nextFloat() - .5f) * power;
+		}
+	}
+
+	/** Landing hard in Swarm form throws the pixels out in a ring. */
+	private void slam(int n, float fallSpeed) {
+		float power = Math.min(1.4f, 0.5f + fallSpeed * 0.6f);
+		for (int i = 0; i < n; i++) {
+			double a = i * 2.399963;
+			float ring = 0.6f + (float) ((i * 0.754877) % 1.0) * 0.6f;
+			vx[i] += (float) Math.cos(a) * power * ring;
+			vz[i] += (float) Math.sin(a) * power * ring;
+			vy[i] += 0.1f + rng.nextFloat() * 0.15f;
+		}
+	}
+
 	// ------------------------------------------------------------------ tick
 
 	public void tick(MinecraftClient mc, ClientPlayerEntity p) {
@@ -432,6 +524,7 @@ public final class ParticleSwarm {
 			updateDisguise(mc, p);
 		}
 		anchorKey(mc, p);
+		dashKey(mc, p);
 		boolean disguised = form == Form.DISGUISE && block != null && disguise != null;
 
 		if (disguised) {
@@ -507,6 +600,15 @@ public final class ParticleSwarm {
 			dy = py - lastY;
 			dz = pz - lastZ;
 		}
+		double fall = hasLast ? py - lastY : 0;
+		boolean onGround = p.isOnGround();
+		if (!onGround) {
+			airMin = Math.min(airMin, (float) fall);
+		} else {
+			if (!wasGround && airMin < -0.55f && form == Form.SWARM && !boat) slam(n, -airMin);
+			airMin = 0f;
+		}
+		wasGround = onGround;
 		lastX = px; lastY = py; lastZ = pz; hasLast = true;
 
 		float jitter = boat ? 0.003f : form == Form.SWARM ? 0.014f : form == Form.CUBE ? 0.006f : 0f;
@@ -715,21 +817,24 @@ public final class ParticleSwarm {
 			drawParticles(matrices, cam, mc.getRenderTickCounter().getTickDelta(false));
 			return;
 		}
-		drawRealBlock(mc, matrices, consumers, cam, disguise, cell);
+		drawRealBlock(mc, matrices, consumers, cam, disguise, cell, 0.0);
 	}
 
 	/** The block left behind with J: a complete real block, so no pixels are missing from it. */
 	private void drawAnchor(MinecraftClient mc, MatrixStack matrices, VertexConsumerProvider consumers, Vec3d cam) {
+		float t = mc.world.getTime() + mc.getRenderTickCounter().getTickDelta(false);
 		for (int k = 0; k < anchorPositions.size(); k++) {
-			drawRealBlock(mc, matrices, consumers, cam, anchorStates.get(k), anchorPositions.get(k));
+			// a slow bob so your blocks can be told apart from real ones
+			double lift = Math.sin(t * 0.12 + k * 1.7) * 0.035;
+			drawRealBlock(mc, matrices, consumers, cam, anchorStates.get(k), anchorPositions.get(k), lift);
 		}
 	}
 
 	private static void drawRealBlock(MinecraftClient mc, MatrixStack matrices, VertexConsumerProvider consumers,
-			Vec3d cam, BlockState state, BlockPos pos) {
+			Vec3d cam, BlockState state, BlockPos pos, double lift) {
 		RenderLayer layer = RenderLayers.getMovingBlockLayer(state);
 		matrices.push();
-		matrices.translate(pos.getX() - cam.x, pos.getY() - cam.y, pos.getZ() - cam.z);
+		matrices.translate(pos.getX() - cam.x, pos.getY() - cam.y + lift, pos.getZ() - cam.z);
 		mc.getBlockRenderManager().renderBlock(state, pos, mc.world, matrices,
 			consumers.getBuffer(layer), false, net.minecraft.util.math.random.Random.create(42L));
 		matrices.pop();
