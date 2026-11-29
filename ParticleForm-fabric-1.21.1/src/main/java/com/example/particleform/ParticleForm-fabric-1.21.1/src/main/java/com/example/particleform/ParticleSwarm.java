@@ -16,6 +16,8 @@ import net.minecraft.item.MiningToolItem;
 import net.minecraft.item.MaceItem;
 import net.minecraft.item.Items;
 import net.minecraft.entity.projectile.PersistentProjectileEntity;
+import net.minecraft.entity.projectile.ProjectileEntity;
+import net.minecraft.client.gui.screen.Screen;
 import net.minecraft.entity.LivingEntity;
 import net.minecraft.entity.Entity;
 import net.minecraft.client.texture.SpriteContents;
@@ -211,6 +213,20 @@ public final class ParticleSwarm {
 	private static final int[] MOVE_KEYS = {
 		GLFW.GLFW_KEY_R, GLFW.GLFW_KEY_X, GLFW.GLFW_KEY_Z, GLFW.GLFW_KEY_C, GLFW.GLFW_KEY_Y};
 	private final boolean[] moveWas = new boolean[MOVE_KEYS.length];
+
+	// ---- pixel energy, the shield (hold I), squeeze (hold O) and the move wheel (hold H) ----
+	private static final float ENERGY_MAX = 100f;
+	/** Energy each move costs, in the order of MOVE_KEYS: burst, spear, storm, mine, grab. */
+	private static final float[] MOVE_COST = {25f, 20f, 40f, 20f, 15f};
+	private static final float SHIELD_DRAIN = 0.35f, SQUEEZE_DRAIN = 0.25f, SHIELD_BLOCK_COST = 4f, ENERGY_REGEN = 0.6f;
+	/** The wheel holds the moves that hurt: burst, spear, storm, mine. */
+	private static final int[] WHEEL_MOVES = {0, 1, 2, 3};
+	private static final String[] MOVE_NAMES = {"Burst", "Spear", "Storm", "Mine", "Grab"};
+	private float energy = ENERGY_MAX;
+	private int energyDelay;                 // ticks before energy starts coming back
+	private boolean shieldOn, squeezeOn, shieldWas, squeezeWas, wheelWas;
+	private int shieldAge, squeezeAge;
+	private final java.util.concurrent.ConcurrentLinkedQueue<double[]> shieldHits = new java.util.concurrent.ConcurrentLinkedQueue<>();
 	private final int[] moveCooldown = new int[MOVE_KEYS.length];
 	private int burstTicks, spearTicks, stormTicks, grabTicks;
 	private int grabId = -1;
@@ -366,6 +382,9 @@ public final class ParticleSwarm {
 
 	/** Set while you are a block or a mob: mobs near you give up on you and cannot hurt you. Null otherwise. */
 	public static volatile java.util.UUID calmPlayer;
+	/** The player who is holding the pixel shield, and which way it faces (read by the damage hook). */
+	public static volatile java.util.UUID shieldPlayer;
+	public static volatile double shieldFwdX, shieldFwdZ;
 	private static boolean calmRegistered;
 	private static final Identifier WOOL_TEX = Identifier.of("minecraft", "textures/entity/sheep/sheep_fur.png");
 
@@ -376,10 +395,19 @@ public final class ParticleSwarm {
 			// single player: damage from mobs is ignored while you are a block or a mob
 			ServerLivingEntityEvents.ALLOW_DAMAGE.register((entity, source, amount) -> {
 				java.util.UUID calm = calmPlayer;
+				java.util.UUID shield = shieldPlayer;
+				// the pixel shield stops projectiles that come from in front of you
+				if (shield != null && entity.getUuid().equals(shield) && source.getSource() instanceof ProjectileEntity shot) {
+					Vec3d rel = shot.getPos().subtract(entity.getPos());
+					if (rel.x * shieldFwdX + rel.z * shieldFwdZ > 0) return false;
+				}
 				return !(calm != null && entity.getUuid().equals(calm) && source.getAttacker() instanceof MobEntity);
 			});
 		}
-		HudRenderCallback.EVENT.register((context, tickCounter) -> drawBlockBorder(context));
+		HudRenderCallback.EVENT.register((context, tickCounter) -> {
+			drawBlockBorder(context);
+			drawEnergyBar(context);
+		});
 	}
 
 	/** True while particles (or a disguise) are showing, so the normal player model should be hidden. */
@@ -463,10 +491,13 @@ public final class ParticleSwarm {
 	/** Makes your hitbox one block (1x1x1) while you are a block. The PlayerDimensionsMixin reads blockHitbox. */
 	private void updateHitbox(MinecraftClient mc, ClientPlayerEntity p, boolean on) {
 		// as a mob you get that mob's size, as a block you get 1 x 1 x 1
-		float w = on && mimicActive ? Math.max(0.3f, mimicW) : 1f;
-		float h = on && mimicActive ? Math.max(0.3f, mimicH) : 1f;
-		if (blockHitbox == on && hitboxWidth == w && hitboxHeight == h) return;
-		blockHitbox = on;
+		// squeezing makes you small enough for a one-block gap
+		boolean squeeze = squeezeOn && !on;
+		float w = on && mimicActive ? Math.max(0.3f, mimicW) : squeeze ? 0.6f : 1f;
+		float h = on && mimicActive ? Math.max(0.3f, mimicH) : squeeze ? 0.6f : 1f;
+		boolean want = on || squeeze;
+		if (blockHitbox == want && hitboxWidth == w && hitboxHeight == h) return;
+		blockHitbox = want;
 		hitboxWidth = w;
 		hitboxHeight = h;
 		hitboxPlayer = p.getUuid();
@@ -1402,6 +1433,10 @@ public final class ParticleSwarm {
 	private void stopMoves() {
 		burstTicks = spearTicks = stormTicks = grabTicks = 0;
 		grabId = -1;
+		shieldOn = squeezeOn = false;
+		shieldAge = squeezeAge = 0;
+		shieldHits.clear();
+		shieldPlayer = null;
 	}
 
 	/** Reads the move keys and keeps mines, explosions, the storm and the grab going. */
@@ -1422,6 +1457,16 @@ public final class ParticleSwarm {
 			if (pressed && !p.isSpectator() && p.isAlive()) useMove(mc, p, k);
 		}
 
+		// hold H to open the wheel of damaging moves; let go over a move to use it
+		boolean wheelDown = mc.currentScreen == null && InputUtil.isKeyPressed(mc.getWindow().getHandle(), GLFW.GLFW_KEY_H);
+		if (wheelDown && !wheelWas && p.isAlive() && !p.isSpectator()) {
+			if (form == Form.HUMAN || !haveForm || active <= 0) p.sendMessage(Text.literal("Turn into pixels first (G)"), true);
+			else mc.setScreen(new WheelScreen());
+		}
+		wheelWas = wheelDown;
+
+		updateEnergy(mc, p);
+		updateShieldSqueeze(mc, p);
 		updateFlyView(p);
 		if (stormTicks > 0) updateStorm(mc, p);
 		if (grabTicks > 0) updateGrab(mc, p);
@@ -1454,6 +1499,11 @@ public final class ParticleSwarm {
 			p.sendMessage(Text.literal("Pixel moves work in single player only"), true);
 			return;
 		}
+		if (!freeEnergy(p) && energy < MOVE_COST[move]) {
+			p.sendMessage(Text.literal("Not enough pixel energy for " + MOVE_NAMES[move]), true);
+			return;
+		}
+		boolean used = true;
 		switch (move) {
 			case 0 -> {
 				int clones = copies.size();
@@ -1477,12 +1527,228 @@ public final class ParticleSwarm {
 				moveCooldown[move] = 160;
 			}
 			case 3 -> {
-				dropMine(p);
-				moveCooldown[move] = 20;
+				used = dropMine(p);
+				if (used) moveCooldown[move] = 20;
 			}
 			default -> {
-				if (grab(mc, p)) moveCooldown[move] = 60;
+				used = grab(mc, p);
+				if (used) moveCooldown[move] = 60;
 			}
+		}
+		if (used && !freeEnergy(p)) {
+			energy = Math.max(0f, energy - MOVE_COST[move]);
+			energyDelay = 30;
+		}
+	}
+
+	private static boolean freeEnergy(ClientPlayerEntity p) {
+		return p.isCreative() || p.isSpectator();
+	}
+
+	/** Energy comes back slowly once you stop spending it. */
+	private void updateEnergy(MinecraftClient mc, ClientPlayerEntity p) {
+		if (freeEnergy(p)) {
+			energy = ENERGY_MAX;
+			return;
+		}
+		if (energyDelay > 0) energyDelay--;
+		else energy = Math.min(ENERGY_MAX, energy + ENERGY_REGEN);
+	}
+
+	/** Hold I for the shield and O to squeeze. Both cost energy every tick. */
+	private void updateShieldSqueeze(MinecraftClient mc, ClientPlayerEntity p) {
+		long window = mc.getWindow().getHandle();
+		boolean sRaw = mc.currentScreen == null && InputUtil.isKeyPressed(window, GLFW.GLFW_KEY_I);
+		boolean qRaw = mc.currentScreen == null && InputUtil.isKeyPressed(window, GLFW.GLFW_KEY_O);
+		boolean sPressed = sRaw && !shieldWas, qPressed = qRaw && !squeezeWas;
+		shieldWas = sRaw;
+		squeezeWas = qRaw;
+		boolean free = freeEnergy(p);
+		boolean canUse = form != Form.HUMAN && haveForm && active > 0 && p.isAlive() && !p.isSpectator() && mc.getServer() != null;
+
+		if ((sPressed || qPressed) && !canUse && p.isAlive() && !p.isSpectator()) {
+			p.sendMessage(Text.literal(form == Form.HUMAN || !haveForm ? "Turn into pixels first (G)" : "Shield and squeeze work in single player only"), true);
+		}
+
+		// ---- shield
+		if (shieldOn) {
+			if (!sRaw || !canUse || (!free && energy <= 0f)) {
+				if (canUse && !free && energy <= 0f) p.sendMessage(Text.literal("Out of pixel energy"), true);
+				shieldOn = false;
+			}
+		} else if (sPressed && canUse && !squeezeOn) {
+			if (!free && energy < 10f) p.sendMessage(Text.literal("Not enough pixel energy for the shield"), true);
+			else {
+				shieldOn = true;
+				shieldAge = 0;
+			}
+		}
+
+		// ---- squeeze: you only stand up again when there is room
+		if (squeezeOn) {
+			boolean keep = qRaw && canUse && (free || energy > 0f) && !p.getAbilities().flying;
+			if (!keep && (canStand(p) || !canUse)) {
+				squeezeOn = false;
+			} else if (!keep && !canStand(p)) {
+				if (qPressed || sRaw) p.sendMessage(Text.literal("Not enough room to stand up"), true);
+			}
+		} else if (qPressed && canUse && !shieldOn) {
+			if (!free && energy < 10f) p.sendMessage(Text.literal("Not enough pixel energy to squeeze"), true);
+			else if (p.getAbilities().flying) p.sendMessage(Text.literal("Land first to squeeze"), true);
+			else {
+				squeezeOn = true;
+				squeezeAge = 0;
+			}
+		}
+
+		if (shieldOn) {
+			shieldAge++;
+			if (!free) energy = Math.max(0f, energy - SHIELD_DRAIN);
+			energyDelay = 25;
+			runShield(mc, p);
+		} else {
+			shieldAge = 0;
+			if (p.getUuid().equals(shieldPlayer)) shieldPlayer = null;
+		}
+		if (squeezeOn) {
+			squeezeAge++;
+			if (!free && qRaw) energy = Math.max(0f, energy - SQUEEZE_DRAIN);
+			if (qRaw) energyDelay = 25;
+		}
+
+		// arrows the shield stopped: spend energy and throw pixels
+		double[] hit;
+		while ((hit = shieldHits.poll()) != null) {
+			if (!free) energy = Math.max(0f, energy - SHIELD_BLOCK_COST);
+			for (int k = 0; k < 14 && active > 0; k++) {
+				int i = rng.nextInt(active);
+				addDebris(hit[0], hit[1], hit[2], r[i], g[i], b[i], 0.3);
+			}
+		}
+	}
+
+	/** Is there room for your whole standing body here? */
+	private static boolean canStand(ClientPlayerEntity p) {
+		Box standing = new Box(p.getX() - 0.3, p.getY(), p.getZ() - 0.3, p.getX() + 0.3, p.getY() + 1.8, p.getZ() + 0.3);
+		return p.getWorld().isSpaceEmpty(p, standing);
+	}
+
+	/** On the world's side: shots coming at the wall vanish, and mobs touching it are pushed back. */
+	private void runShield(MinecraftClient mc, ClientPlayerEntity p) {
+		double yaw = Math.toRadians(p.getYaw());
+		final double fx = -Math.sin(yaw), fz = Math.cos(yaw), rx = -Math.cos(yaw), rz = -Math.sin(yaw);
+		shieldFwdX = fx;
+		shieldFwdZ = fz;
+		shieldPlayer = p.getUuid();
+		MinecraftServer server = mc.getServer();
+		if (server == null) return;
+		final java.util.UUID id = p.getUuid();
+		final Vec3d base = p.getPos();
+		server.execute(() -> {
+			ServerPlayerEntity sp = server.getPlayerManager().getPlayer(id);
+			if (sp == null) return;
+			Box area = new Box(base.x - 3.8, base.y - 0.5, base.z - 3.8, base.x + 3.8, base.y + 3.0, base.z + 3.8);
+			for (ProjectileEntity shot : sp.getServerWorld().getEntitiesByClass(ProjectileEntity.class, area,
+					e -> e.getOwner() != sp)) {
+				Vec3d rel = shot.getPos().subtract(base);
+				double along = rel.x * fx + rel.z * fz, side = rel.x * rx + rel.z * rz;
+				Vec3d v = shot.getVelocity();
+				if (along > 0.4 && along < 3.6 && Math.abs(side) < 1.6 && rel.y > -0.5 && rel.y < 2.9
+						&& v.x * fx + v.z * fz < 0) {
+					shieldHits.add(new double[] {shot.getX(), shot.getY(), shot.getZ()});
+					shot.discard();
+				}
+			}
+			for (MobEntity mob : sp.getServerWorld().getEntitiesByClass(MobEntity.class, area,
+					m -> m.isAlive() && !isPet(m, sp))) {
+				Vec3d rel = mob.getPos().subtract(base);
+				double along = rel.x * fx + rel.z * fz, side = rel.x * rx + rel.z * rz;
+				if (along > 0.2 && along < 1.9 && Math.abs(side) < 1.5) {
+					mob.addVelocity(fx * 0.3, 0.04, fz * 0.3);
+					mob.velocityModified = true;
+				}
+			}
+		});
+	}
+
+	/** The wheel: hold H, move the mouse towards a move, let go. */
+	private static final class WheelScreen extends Screen {
+		private int hover = -1;
+
+		WheelScreen() {
+			super(Text.literal("Pixel moves"));
+		}
+
+		@Override
+		public boolean shouldPause() {
+			return false;
+		}
+
+		private int slotAt(int mx, int my) {
+			int dx = mx - width / 2, dy = my - height / 2;
+			if (Math.hypot(dx, dy) < 18) return -1;
+			if (Math.abs(dx) > Math.abs(dy)) return dx > 0 ? 1 : 3;
+			return dy > 0 ? 2 : 0;
+		}
+
+		@Override
+		public void render(DrawContext c, int mx, int my, float delta) {
+			ParticleSwarm s = ParticleSwarm.instance;
+			int cx = width / 2, cy = height / 2;
+			hover = slotAt(mx, my);
+			c.fill(0, 0, width, height, 0x66000000);
+			int[][] spot = {{0, -62}, {88, 0}, {0, 62}, {-88, 0}};
+			for (int k = 0; k < WHEEL_MOVES.length; k++) {
+				int move = WHEEL_MOVES[k];
+				int bx = cx + spot[k][0] - 40, by = cy + spot[k][1] - 17;
+				boolean cooling = s != null && s.moveCooldown[move] > 0;
+				boolean poor = s != null && MinecraftClient.getInstance().player != null
+					&& !freeEnergy(MinecraftClient.getInstance().player) && s.energy < MOVE_COST[move];
+				int back = k == hover ? 0xEE2A7FA8 : 0xCC101820;
+				c.fill(bx - 1, by - 1, bx + 81, by + 35, k == hover ? 0xFF8FE3FF : 0xFF3A4A58);
+				c.fill(bx, by, bx + 80, by + 34, back);
+				int colour = poor ? 0xFFFF6B6B : cooling ? 0xFF9AA5AE : 0xFFFFFFFF;
+				c.drawCenteredTextWithShadow(textRenderer, Text.literal(MOVE_NAMES[move]), bx + 40, by + 7, colour);
+				String note = poor ? "no energy" : cooling ? "recharging" : "cost " + (int) MOVE_COST[move];
+				c.drawCenteredTextWithShadow(textRenderer, Text.literal(note), bx + 40, by + 20, colour);
+			}
+			c.fill(cx - 3, cy - 3, cx + 3, cy + 3, 0xFFFFFFFF);
+			c.drawCenteredTextWithShadow(textRenderer, Text.literal("Let go of H to use. Esc cancels."), cx, cy + 96, 0xFFCCCCCC);
+		}
+
+		@Override
+		public boolean keyReleased(int keyCode, int scanCode, int modifiers) {
+			if (keyCode == GLFW.GLFW_KEY_H) {
+				int pick = hover;
+				MinecraftClient mc = MinecraftClient.getInstance();
+				mc.setScreen(null);
+				ParticleSwarm s = ParticleSwarm.instance;
+				if (pick >= 0 && s != null && mc.player != null) s.useMove(mc, mc.player, WHEEL_MOVES[pick]);
+				return true;
+			}
+			return super.keyReleased(keyCode, scanCode, modifiers);
+		}
+	}
+
+	/** The pixel energy bar (left) and the survival flight bar (right), above the hotbar. */
+	private void drawEnergyBar(DrawContext context) {
+		MinecraftClient mc = MinecraftClient.getInstance();
+		if (mc.player == null || mc.options.hudHidden || !haveForm || form == Form.HUMAN) return;
+		int w = context.getScaledWindowWidth(), h = context.getScaledWindowHeight();
+		int x = w / 2 - 91, y = h - 62, len = 90;
+		float fill = MathHelper.clamp(energy / ENERGY_MAX, 0f, 1f);
+		boolean low = fill < 0.25f && !freeEnergy(mc.player);
+		context.fill(x - 1, y - 1, x + len + 1, y + 6, 0xFF000000);
+		context.fill(x, y, x + len, y + 5, 0xFF1B2630);
+		context.fill(x, y, x + (int) (len * fill), y + 5, low ? 0xFFFF8A3D : 0xFF35D0FF);
+		String label = "Pixels " + (int) energy + (shieldOn ? "  SHIELD" : squeezeOn ? "  SQUEEZE" : "");
+		context.drawText(mc.textRenderer, label, x, y - 10, 0xFFFFFFFF, true);
+		if (!freeEnergy(mc.player) && (flightLoss > 0f || mc.player.getAbilities().flying)) {
+			int x2 = w / 2 + 1;
+			context.fill(x2 - 1, y - 1, x2 + len + 1, y + 6, 0xFF000000);
+			context.fill(x2, y, x2 + len, y + 5, 0xFF1B2630);
+			context.fill(x2, y, x2 + (int) (len * (1f - flightLoss)), y + 5, 0xFFD6E6FF);
+			context.drawText(mc.textRenderer, "Flight", x2, y - 10, 0xFFFFFFFF, true);
 		}
 	}
 
@@ -1582,10 +1848,10 @@ public final class ParticleSwarm {
 	}
 
 	/** Leaves a patch of your pixels on the ground. */
-	private void dropMine(ClientPlayerEntity p) {
+	private boolean dropMine(ClientPlayerEntity p) {
 		if (!p.isOnGround()) {
 			p.sendMessage(Text.literal("Stand on the ground to place a mine"), true);
-			return;
+			return false;
 		}
 		Mine mine = new Mine();
 		mine.pos = p.getPos();
@@ -1596,6 +1862,7 @@ public final class ParticleSwarm {
 		mines.add(mine);
 		if (mines.size() > MAX_MINES) mines.remove(0);
 		p.sendMessage(Text.literal("Pixel mine placed (" + mines.size() + "/" + MAX_MINES + ")"), true);
+		return true;
 	}
 
 	/** A mine arms after a second, then explodes when a mob steps on it. */
@@ -1673,6 +1940,39 @@ public final class ParticleSwarm {
 	private void moveTargets(MinecraftClient mc, ClientPlayerEntity p, int n) {
 		if (form == Form.HUMAN) return;
 		double px = p.getX(), py = p.getY(), pz = p.getZ();
+
+		if (squeezeOn) {
+			// a flat, flowing stream of pixels along the ground
+			double yaw = Math.toRadians(p.getYaw());
+			double fx = -Math.sin(yaw), fz = Math.cos(yaw), rx = -Math.cos(yaw), rz = -Math.sin(yaw);
+			for (int i = 0; i < n; i++) {
+				double along = (((i * 0.618034) % 1.0) - 0.5) * 1.1;
+				double across = (((i * 0.754877) % 1.0) - 0.5) * 0.45;
+				double flow = Math.sin(squeezeAge * 0.35 + i * 0.05) * 0.04;
+				tx[i] = px + fx * along + rx * across;
+				ty[i] = py + 0.05 + ((i * 0.381966) % 1.0) * 0.3 + flow;
+				tz[i] = pz + fz * along + rz * across;
+				tsz[i] = 0.85f;
+			}
+		}
+
+		if (shieldOn) {
+			// three in five pixels make a standing wall in front of you; the rest stay as your body
+			double yaw = Math.toRadians(p.getYaw());
+			double fx = -Math.sin(yaw), fz = Math.cos(yaw), rx = -Math.cos(yaw), rz = -Math.sin(yaw);
+			double grow = Math.min(1.0, shieldAge / 6.0);
+			double dist = 0.5 + 1.1 * grow;
+			for (int i = 0; i < n; i++) {
+				if (i % 5 >= 3) continue;
+				double u = (((i * 0.618034) % 1.0) - 0.5) * 2.8 * grow;
+				double v = ((i * 0.754877) % 1.0) * 2.5 * grow;
+				double ripple = Math.sin(shieldAge * 0.25 + i * 0.37) * 0.04;
+				tx[i] = px + fx * (dist + ripple) + rx * u;
+				ty[i] = py + 0.05 + v;
+				tz[i] = pz + fz * (dist + ripple) + rz * u;
+				tsz[i] = 1.05f;
+			}
+		}
 
 		if (stormTicks > 0) {
 			double spin = (STORM_TICKS - stormTicks) * 0.55;
@@ -2357,6 +2657,11 @@ public final class ParticleSwarm {
 				}
 				int k = bodyOrder[rank];
 				cr = wornR[k]; cg = wornG[k]; cb = wornB[k];
+			}
+			if (shieldOn && i % 5 < 3) { // the wall glows blue
+				cr = cr * 0.5f + 0.1f;
+				cg = cg * 0.5f + 0.4f;
+				cb = cb * 0.5f + 0.5f;
 			}
 			r[i] += (cr - r[i]) * .22f;
 			g[i] += (cg - g[i]) * .22f;
