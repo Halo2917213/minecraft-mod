@@ -66,6 +66,7 @@ import net.minecraft.item.ArmorItem;
 import net.minecraft.item.BlockItem;
 import net.minecraft.item.ItemStack;
 import net.minecraft.registry.tag.BlockTags;
+import net.minecraft.particle.ParticleTypes;
 import net.minecraft.registry.tag.FluidTags;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.sound.SoundCategory;
@@ -190,6 +191,14 @@ public final class ParticleSwarm {
 	private final float[] camoTexR = new float[256], camoTexG = new float[256], camoTexB = new float[256];
 	private int camoTexN;                // pixels of the real texture you are copying (0 = just the average colour)
 	private final java.util.Map<BlockState, Template> camoCache = new java.util.HashMap<>();
+	// ---- hit and death effects, fire and cold, drips, idle drift, glow, size and the pixel bridge ----
+	private final boolean[] glowing = new boolean[MAX];
+	private boolean dyingNow, burningNow, coldNow;
+	private double deathY;
+	private int prevHurt, idleAge, sizeStage;
+	private float idle, wet;
+	private double bridgeY = Double.NaN;
+	private boolean sizeWas;
 	private boolean powerJumped;         // a jumping mob only gets its big jump once per jump
 
 	// ---- turning into a mob (M) ----
@@ -497,6 +506,8 @@ public final class ParticleSwarm {
 		else blockHitbox = false;
 		releasePossession();
 		calmPlayer = null;
+		if (sizeStage != 0 && mc.player != null) setSize(mc, mc.player, 0);
+		bridgeY = Double.NaN;
 		clear();
 	}
 
@@ -2912,6 +2923,7 @@ public final class ParticleSwarm {
 			eff = Form.HUMAN;
 			updateHitbox(mc, p, false);
 			calmPlayer = null;
+			if (sizeStage != 0) setSize(mc, p, 0);
 			anchorKey(mc, p); // the block you left behind stays until you press J
 			clear();
 			return;
@@ -2955,6 +2967,10 @@ public final class ParticleSwarm {
 		mobActionKey(mc, p);
 		mobPower(mc, p);
 		calmMobs(mc, p);
+		reactions(mc, p);
+		bridgeKey(mc, p);
+		sizeKey(mc, p);
+		if (sizeStage != 0 && (mimicActive || eff != Form.SWARM)) setSize(mc, p, 0);
 		boolean possessing = mimicActive;
 		boolean disguised = eff == Form.DISGUISE && block != null && disguise != null;
 
@@ -2988,7 +3004,7 @@ public final class ParticleSwarm {
 			boatTargets(p, n, hasLast ? Math.hypot(px - lastX, pz - lastZ) : 0);
 		} else {
 			bodyTargets(body, p, n);
-			for (int i = 0; i < n; i++) tsz[i] = body.size[bodyOrder[i]] * 0.95f;
+			for (int i = 0; i < n; i++) tsz[i] = body.size[bodyOrder[i]] * 0.95f * p.getScale();
 		}
 
 		// falling in Swarm form: your pixels trail behind, the higher ones the most
@@ -3143,6 +3159,18 @@ public final class ParticleSwarm {
 		if (camo > 0.01f && camoSample++ % 10 == 0) sampleCamo(mc, p);
 		lastX = px; lastY = py; lastZ = pz; hasLast = true;
 
+		// standing still for a while, your pixels float and shimmer gently
+		idleAge++;
+		float idleWant = stillTicks > 100 && eff == Form.SWARM && !boat && !possessing && !p.getAbilities().flying ? 1f : 0f;
+		idle += (idleWant - idle) * 0.03f;
+		if (idle > 0.01f) {
+			for (int i = 0; i < n; i++) {
+				tx[i] += idle * 0.025 * Math.sin(idleAge * 0.07 + i * 1.3);
+				ty[i] += idle * 0.035 * Math.sin(idleAge * 0.06 + i * 0.7);
+				tz[i] += idle * 0.025 * Math.cos(idleAge * 0.05 + i * 1.1);
+			}
+		}
+
 		if (slamTimer > 0) slamTimer--;
 		float stiff = slamTimer > 0 ? STIFF * 0.7f : STIFF;
 		float jitter = appearing > 0 || form == Form.HUMAN ? 0f : boat ? 0.003f : eff == Form.SWARM ? 0.014f : eff == Form.CUBE ? 0.006f : 0f;
@@ -3154,10 +3182,22 @@ public final class ParticleSwarm {
 			int limb = posed ? body.part[bodyOrder[i]] : -1;
 			boolean quick = limb == Template.R_ARM || limb == Template.L_ARM; // fast arm movement
 			float keep = quick ? 0.15f : DAMP, pull = quick ? 0.75f : stiff;
+			if (dyingNow) {
+				keep = 0.9f; // no longer held together
+				pull = 0f;
+			}
 			vx[i] = vx[i] * keep + (float) (tx[i] - x[i]) * pull + (rng.nextFloat() - .5f) * jitter;
 			vy[i] = vy[i] * keep + (float) (ty[i] - y[i]) * pull + (rng.nextFloat() - .5f) * jitter;
 			vz[i] = vz[i] * keep + (float) (tz[i] - z[i]) * pull + (rng.nextFloat() - .5f) * jitter;
+			if (dyingNow) vy[i] -= 0.03f;
+			else if (burningNow) vy[i] += 0.006f * rng.nextFloat(); // embers drift up
 			x[i] += vx[i]; y[i] += vy[i]; z[i] += vz[i];
+			if (dyingNow && y[i] < deathY + 0.03) { // the pile on the ground
+				y[i] = deathY + 0.03;
+				vy[i] = 0f;
+				vx[i] *= 0.5f;
+				vz[i] *= 0.5f;
+			}
 
 			// colour: your skin, except a disguise takes the block's colours
 			float cr, cg, cb;
@@ -3195,6 +3235,24 @@ public final class ParticleSwarm {
 				cr += (wantR - cr) * camo;
 				cg += (wantG - cg) * camo;
 				cb += (wantB - cb) * camo;
+			}
+			glowing[i] = possessing && glowPixel(mimicR[i], mimicG[i], mimicB[i]);
+			if (burningNow && i % 3 != 0) { // embers
+				float f = 0.35f + 0.4f * (float) Math.sin(idleAge * 0.35 + i * 1.7);
+				cr += (1.0f - cr) * f;
+				cg += (0.45f - cg) * f;
+				cb += (0.08f - cb) * f;
+			} else if (coldNow) { // frost
+				cr += (0.8f - cr) * 0.35f;
+				cg += (0.93f - cg) * 0.35f;
+				cb += (1.0f - cb) * 0.35f;
+				if ((i * 13 + idleAge / 3) % 40 == 0) cr = cg = cb = 1f; // sparkle
+			}
+			if (wet > 0.01f) { // wet pixels look darker
+				float d = 1f - 0.25f * Math.min(1f, wet);
+				cr *= d;
+				cg *= d;
+				cb *= d;
 			}
 			r[i] += (cr - r[i]) * .22f;
 			g[i] += (cg - g[i]) * .22f;
@@ -3398,9 +3456,10 @@ public final class ParticleSwarm {
 				ly = 16f + dy * cLean - dz * sLean;
 				lz = dz * cLean + dy * sLean;
 			}
-			tx[i] = px + rx * (lx / 16f) + fx * (lz / 16f);
-			ty[i] = py + ly / 16f + yOff;
-			tz[i] = pz + rz * (lx / 16f) + fz * (lz / 16f);
+			final float sc = p.getScale(); // tiny and giant sizes
+			tx[i] = px + (rx * (lx / 16f) + fx * (lz / 16f)) * sc;
+			ty[i] = py + (ly / 16f + yOff) * sc;
+			tz[i] = pz + (rz * (lx / 16f) + fz * (lz / 16f)) * sc;
 		}
 	}
 
@@ -3725,6 +3784,130 @@ public final class ParticleSwarm {
 		}
 	}
 
+	// ------------------------------------------------------- hits, fire, cold, drips, size, bridge
+
+	/** Hits knock pixels off you, dying scatters you, fire and cold change your colours, and water drips off you. */
+	private void reactions(MinecraftClient mc, ClientPlayerEntity p) {
+		boolean dead = p.isDead() || p.getHealth() <= 0f;
+		if (dead && !dyingNow) {
+			deathY = p.getY();
+			scatter(0.6f);
+		}
+		if (!dead && dyingNow) hasLast = false; // after you respawn, your pixels fly back to you
+		dyingNow = dead;
+
+		if (!dead && p.hurtTime > prevHurt) popPixels(0.35f);
+		prevHurt = p.hurtTime;
+
+		burningNow = !dead && p.isOnFire();
+		BlockState ground = mc.world.getBlockState(BlockPos.ofFloored(p.getX(), p.getY() - 0.2, p.getZ()));
+		coldNow = !dead && !burningNow
+			&& (p.getFrozenTicks() > 20 || ground.isIn(BlockTags.ICE) || ground.isIn(BlockTags.SNOW));
+
+		boolean rainy = mc.world.isRaining() && mc.world.isSkyVisible(p.getBlockPos());
+		if (p.isTouchingWater() || rainy) wet = 1f;
+		else wet = Math.max(0f, wet - 0.004f);
+		if (burningNow) wet = 0f;
+
+		if (active > 0 && haveForm) {
+			int i = rng.nextInt(active);
+			if (burningNow && rng.nextFloat() < 0.5f) {
+				mc.world.addParticle(ParticleTypes.FLAME, x[i], y[i], z[i], 0, 0.02, 0);
+			} else if (coldNow && rng.nextFloat() < 0.3f) {
+				mc.world.addParticle(ParticleTypes.SNOWFLAKE, x[i], y[i], z[i], 0, -0.01, 0);
+			}
+			if (wet > 0.05f && rng.nextFloat() < wet * 0.4f) {
+				mc.world.addParticle(ParticleTypes.FALLING_WATER, x[i], y[i], z[i], 0, 0, 0);
+			}
+		}
+	}
+
+	/** Some of your pixels pop off and fly back, the way a hit feels. */
+	private void popPixels(float power) {
+		for (int i = 0; i < active; i++) {
+			float k = rng.nextFloat() < 0.2f ? 3f : 1f;
+			vx[i] += (rng.nextFloat() - .5f) * power * k;
+			vy[i] += (rng.nextFloat() - .5f) * power * k;
+			vz[i] += (rng.nextFloat() - .5f) * power * k;
+		}
+	}
+
+	/** The glowing parts of some mobs: eyes, chests and fire shine at full brightness, even in the dark. */
+	private boolean glowPixel(float r, float g, float b) {
+		EntityType<?> t = mimicType;
+		if (t == null) return false;
+		if (t == EntityType.BLAZE || t == EntityType.MAGMA_CUBE) return r > 0.6f && g > 0.3f;
+		if (t == EntityType.GLOW_SQUID || t == EntityType.ALLAY) return b > 0.45f;
+		if (t == EntityType.WARDEN) return g > 0.55f && b > 0.55f && r < 0.5f;
+		if (t == EntityType.SPIDER || t == EntityType.CAVE_SPIDER) return r > 0.55f && g < 0.25f && b < 0.25f;
+		if (t == EntityType.ENDERMAN) return r > 0.55f && b > 0.55f && g < 0.45f;
+		return false;
+	}
+
+	/** Hold ; in Swarm form to walk on a bridge of pixels at the height you started. Let go and you fall. */
+	private void bridgeKey(MinecraftClient mc, ClientPlayerEntity p) {
+		boolean down = mc.currentScreen == null && InputUtil.isKeyPressed(mc.getWindow().getHandle(), GLFW.GLFW_KEY_SEMICOLON);
+		if (!down || !haveForm || form != Form.SWARM || mimicActive || p.getAbilities().flying || p.isTouchingWater()) {
+			bridgeY = Double.NaN;
+			return;
+		}
+		if (Double.isNaN(bridgeY)) bridgeY = p.getY();
+		Vec3d v = p.getVelocity();
+		if (p.getY() <= bridgeY + 0.05 && v.y <= 0.0) { // stand on it
+			p.setPosition(p.getX(), bridgeY, p.getZ());
+			p.setVelocity(v.x, 0.0, v.z);
+			p.setOnGround(true);
+			p.fallDistance = 0f;
+			MinecraftServer server = mc.getServer();
+			if (server != null) {
+				final java.util.UUID id = p.getUuid();
+				server.execute(() -> {
+					ServerPlayerEntity sp = server.getPlayerManager().getPlayer(id);
+					if (sp != null) sp.fallDistance = 0f;
+				});
+			}
+		}
+		if (trail.size() < MAX_TRAIL - 20) { // the pixels of the bridge fade behind you
+			for (int k = 0; k < 8; k++) {
+				trail.add(new double[] {
+					p.getX() + (rng.nextDouble() - .5) * 1.4, bridgeY - 0.03, p.getZ() + (rng.nextDouble() - .5) * 1.4,
+					0.55, 0.85, 1.0, TRAIL_LIFE + 15 - rng.nextInt(8)});
+			}
+		}
+	}
+
+	/** ] cycles your size in Swarm form: normal, tiny, giant. Single player only. */
+	private void sizeKey(MinecraftClient mc, ClientPlayerEntity p) {
+		boolean down = mc.currentScreen == null && InputUtil.isKeyPressed(mc.getWindow().getHandle(), GLFW.GLFW_KEY_RIGHT_BRACKET);
+		boolean pressed = down && !sizeWas;
+		sizeWas = down;
+		if (!pressed) return;
+		if (form != Form.SWARM || mimicActive || eff != Form.SWARM) {
+			p.sendMessage(Text.literal("Size changes work in Swarm form (G), not as a block or a mob"), true);
+			return;
+		}
+		setSize(mc, p, (sizeStage + 1) % 3);
+	}
+
+	private void setSize(MinecraftClient mc, ClientPlayerEntity p, int stage) {
+		MinecraftServer server = mc.getServer();
+		if (server == null) {
+			sizeStage = 0;
+			p.sendMessage(Text.literal("Size changes work in single player only"), true);
+			return;
+		}
+		sizeStage = stage;
+		final double scale = stage == 1 ? 0.3 : stage == 2 ? 2.5 : 1.0;
+		final java.util.UUID id = p.getUuid();
+		server.execute(() -> {
+			ServerPlayerEntity sp = server.getPlayerManager().getPlayer(id);
+			if (sp == null) return;
+			EntityAttributeInstance inst = sp.getAttributeInstance(EntityAttributes.GENERIC_SCALE);
+			if (inst != null) inst.setBaseValue(scale);
+		});
+		p.sendMessage(Text.literal(stage == 1 ? "Tiny" : stage == 2 ? "Giant" : "Normal size"), true);
+	}
+
 	// ------------------------------------------------------------------ trails
 
 	/** While you are in a pixel form, your flying arrows and tridents shed pixels in your colours. */
@@ -3884,7 +4067,8 @@ public final class ParticleSwarm {
 			float cz = (float) (oz[i] + (z[i] - oz[i]) * delta - cam.z);
 
 			float h = sz[i] * (1f / 16f) * 0.5f;
-			float cr = r[i] * light, cg = g[i] * light, cb = b[i] * light;
+			float lt = glowing[i] ? 1f : light; // glowing parts shine in the dark
+			float cr = r[i] * lt, cg = g[i] * lt, cb = b[i] * lt;
 
 			// only the faces turned towards the camera
 			if (cy < 0) quad(buf, m, cx - h, cy + h, cz - h, cx + h, cy + h, cz - h, cx + h, cy + h, cz + h, cx - h, cy + h, cz + h, cr, cg, cb, 1.0f);
