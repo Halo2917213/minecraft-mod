@@ -221,7 +221,8 @@ public final class ParticleSwarm {
 	private static final float MINE_PIXELS = 0.12f;      // pixels each mine holds (taken from your feet)
 	private static final float COPY_PIXELS = 0.10f;      // pixels each copy holds
 	private static final float ARM_SHARE = 0.25f;        // your arms are about a quarter of your pixels
-	private static final float SHIELD_DRAIN = 0.0007f, SQUEEZE_DRAIN = 0.0004f, SHIELD_BLOCK_COST = 0.02f;
+	private static final float SQUEEZE_DRAIN = 0.0004f;
+	private static final float SHIELD_SHARE = 0.6f;       // the wall is made of up to 60% of your pixels, and nothing else is spent
 	private static final float REGEN_SLOW = 0.0004f, REGEN_CHANNEL = 0.004f;
 	private static final int MAX_SUCK = 2500;
 	/** Hold this to pull your lost pixels back in. Change this line (and the name) to use another key. */
@@ -248,6 +249,7 @@ public final class ParticleSwarm {
 	public static volatile java.util.UUID stealPlayer;
 	private boolean shieldOn, squeezeOn, shieldWas, squeezeWas, wheelWas;
 	private int shieldAge, squeezeAge, squeezePass;
+	private int shieldSlots;                 // how many pixels in every 20 are in the wall (0 to 12)
 	private final java.util.concurrent.ConcurrentLinkedQueue<double[]> shieldHits = new java.util.concurrent.ConcurrentLinkedQueue<>();
 	private final int[] moveCooldown = new int[MOVE_KEYS.length];
 	private int burstTicks, spearTicks, stormTicks, grabTicks;
@@ -1609,7 +1611,8 @@ public final class ParticleSwarm {
 	/** Everything that is currently out of your body, as a share of all your pixels (can go over 1). */
 	private float outRaw() {
 		return flightLoss + spentBody + spentFeet + ARM_SHARE * spentArms + heartLoss + pendingReturn
-			+ copies.size() * COPY_PIXELS + mines.size() * MINE_PIXELS + anchorPositions.size() * (1f / BLOCK_STEPS);
+			+ copies.size() * COPY_PIXELS + mines.size() * MINE_PIXELS + anchorPositions.size() * (1f / BLOCK_STEPS)
+			+ (shieldOn ? shieldSlots / 20f : 0f);
 	}
 
 	/** The share of your pixels that are free to use right now, 0 to 1. */
@@ -1774,13 +1777,12 @@ public final class ParticleSwarm {
 
 		// ---- shield
 		if (shieldOn) {
-			if (!sRaw || !canUse || (!free && have() < 0.03f)) {
-				if (canUse && !free && have() < 0.03f) p.sendMessage(Text.literal("Out of pixels"), true);
-				shieldOn = false;
-			}
+			if (!sRaw || !canUse) shieldOn = false; // the wall's pixels flow back into you
 		} else if (sPressed && canUse && !squeezeOn) {
 			if (!free && have() < 0.10f) p.sendMessage(Text.literal("Not enough pixels for the shield (needs 10%)"), true);
 			else {
+				// the wall takes as many pixels as you can spare, up to 60%
+				shieldSlots = Math.round(Math.min(SHIELD_SHARE, free ? SHIELD_SHARE : have()) * 20f);
 				shieldOn = true;
 				shieldAge = 0;
 			}
@@ -1805,8 +1807,6 @@ public final class ParticleSwarm {
 
 		if (shieldOn) {
 			shieldAge++;
-			if (!free) spentBody = Math.min(1f, spentBody + SHIELD_DRAIN);
-			regenDelay = 60;
 			runShield(mc, p);
 		} else {
 			shieldAge = 0;
@@ -1821,10 +1821,9 @@ public final class ParticleSwarm {
 			squeezePass = 0;
 		}
 
-		// arrows the shield stopped: each one burns some pixels, and pixels fly off the wall
+		// arrows the shield stopped: pixels fly off the wall (it costs nothing extra)
 		double[] hit;
 		while ((hit = shieldHits.poll()) != null) {
-			if (!free) spentBody = Math.min(1f, spentBody + SHIELD_BLOCK_COST);
 			for (int k = 0; k < 14 && active > 0; k++) {
 				int i = rng.nextInt(active);
 				addDebris(hit[0], hit[1], hit[2], r[i], g[i], b[i], 0.3);
@@ -2201,13 +2200,13 @@ public final class ParticleSwarm {
 		}
 
 		if (shieldOn) {
-			// three in five pixels make a standing wall in front of you; the rest stay as your body
+			// the wall's pixels stand in front of you; the rest stay as your body
 			double yaw = Math.toRadians(p.getYaw());
 			double fx = -Math.sin(yaw), fz = Math.cos(yaw), rx = -Math.cos(yaw), rz = -Math.sin(yaw);
 			double grow = Math.min(1.0, shieldAge / 6.0);
 			double dist = 0.5 + 1.1 * grow;
 			for (int i = 0; i < n; i++) {
-				if (i % 5 >= 3) continue;
+				if (i % 20 >= shieldSlots) continue;
 				double u = (((i * 0.618034) % 1.0) - 0.5) * 2.8 * grow;
 				double v = ((i * 0.754877) % 1.0) * 2.5 * grow;
 				double ripple = Math.sin(shieldAge * 0.25 + i * 0.37) * 0.04;
@@ -2912,7 +2911,7 @@ public final class ParticleSwarm {
 				int k = bodyOrder[rank];
 				cr = wornR[k]; cg = wornG[k]; cb = wornB[k];
 			}
-			if (shieldOn && i % 5 < 3) { // the wall glows blue
+			if (shieldOn && i % 20 < shieldSlots) { // the wall glows blue
 				cr = cr * 0.5f + 0.1f;
 				cg = cg * 0.5f + 0.4f;
 				cb = cb * 0.5f + 0.5f;
