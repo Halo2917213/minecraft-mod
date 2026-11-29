@@ -190,6 +190,8 @@ public final class ParticleSwarm {
 	private int prevHurt, idleAge, sizeStage;
 	private float idle, wet;
 	private double bridgeY = Double.NaN;
+	private final java.util.ArrayList<double[]> flyers = new java.util.ArrayList<>(); // pixels flying from your body to the bridge
+	private final int[] borrowed = new int[MAX];   // ticks a pixel is away from your body, building the bridge
 	private boolean sizeWas;
 	private boolean powerJumped;         // a jumping mob only gets its big jump once per jump
 
@@ -500,6 +502,8 @@ public final class ParticleSwarm {
 		calmPlayer = null;
 		if (sizeStage != 0 && mc.player != null) setSize(mc, mc.player, 0);
 		bridgeY = Double.NaN;
+		flyers.clear();
+		java.util.Arrays.fill(borrowed, 0);
 		clear();
 	}
 
@@ -3683,8 +3687,33 @@ public final class ParticleSwarm {
 		return false;
 	}
 
+	/** Moves the pixels that fly from your body to the bridge, and brings borrowed pixels back. */
+	private void bridgeFlow() {
+		for (int i = 0; i < active; i++) {
+			if (borrowed[i] > 0) borrowed[i]--;
+		}
+		java.util.Iterator<double[]> it = flyers.iterator();
+		while (it.hasNext()) {
+			double[] f = it.next();
+			double dx = f[3] - f[0], dy = f[4] - f[1], dz = f[5] - f[2];
+			double d = Math.sqrt(dx * dx + dy * dy + dz * dz);
+			if (d < 0.08) { // arrived: it stays as part of the bridge and fades
+				trail.add(new double[] {f[3], f[4], f[5], f[6], f[7], f[8], TRAIL_LIFE + 15 - rng.nextInt(8)});
+				it.remove();
+				continue;
+			}
+			double step = Math.min(d, 0.12 + d * 0.2);
+			f[0] += dx / d * step;
+			f[1] += dy / d * step;
+			f[2] += dz / d * step;
+			trail.add(new double[] {f[0], f[1], f[2], f[6], f[7], f[8], 4}); // a short streak while it flies
+		}
+		while (trail.size() > MAX_TRAIL) trail.removeFirst();
+	}
+
 	/** Hold ; in Swarm form to walk on a bridge of pixels at the height you started. Let go and you fall. */
 	private void bridgeKey(MinecraftClient mc, ClientPlayerEntity p) {
+		bridgeFlow();
 		boolean down = mc.currentScreen == null && InputUtil.isKeyPressed(mc.getWindow().getHandle(), GLFW.GLFW_KEY_SEMICOLON);
 		if (!down || !haveForm || form != Form.SWARM || mimicActive || p.getAbilities().flying || p.isTouchingWater()) {
 			bridgeY = Double.NaN;
@@ -3706,11 +3735,16 @@ public final class ParticleSwarm {
 				});
 			}
 		}
-		if (trail.size() < MAX_TRAIL - 20) { // the pixels of the bridge fade behind you
-			for (int k = 0; k < 8; k++) {
-				trail.add(new double[] {
-					p.getX() + (rng.nextDouble() - .5) * 1.4, bridgeY - 0.03, p.getZ() + (rng.nextDouble() - .5) * 1.4,
-					0.55, 0.85, 1.0, TRAIL_LIFE + 15 - rng.nextInt(8)});
+		// pixels leave your body, fly out and settle as the bridge (only for show: they cost nothing)
+		if (active > 0) {
+			for (int k = 0; k < 10 && flyers.size() < 150; k++) {
+				int i = rng.nextInt(active);
+				if (borrowed[i] > 0 || isAway(i) || isLost(i) || sz[i] < 0.02f) continue;
+				borrowed[i] = 20; // hidden from your body for a moment
+				double ahead = rng.nextDouble() * 6.0; // the bridge grows in the direction you walk
+				double gx = p.getX() + v.x * ahead + (rng.nextDouble() - .5) * 1.2;
+				double gz = p.getZ() + v.z * ahead + (rng.nextDouble() - .5) * 1.2;
+				flyers.add(new double[] {x[i], y[i], z[i], gx, bridgeY - 0.03, gz, r[i], g[i], b[i]});
 			}
 		}
 	}
@@ -3899,7 +3933,7 @@ public final class ParticleSwarm {
 		for (int k = 0; k < 4; k++) buf.vertex(m, 0f, 0f, 0f).color(0f, 0f, 0f, 1f);
 
 		for (int i = 0; i < active; i++) {
-			if (isAway(i) || isLost(i)) continue; // out in blocks you left behind, or used up by flying
+			if (isAway(i) || isLost(i) || borrowed[i] > 0) continue; // out in blocks you left behind, used up by flying, or building the bridge
 			if (sz[i] < 0.02f) continue;
 			float cx = (float) (ox[i] + (x[i] - ox[i]) * delta - cam.x);
 			float cy = (float) (oy[i] + (y[i] - oy[i]) * delta - cam.y);
