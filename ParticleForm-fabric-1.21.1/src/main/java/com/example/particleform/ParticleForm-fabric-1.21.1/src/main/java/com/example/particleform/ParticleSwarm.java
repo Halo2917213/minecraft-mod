@@ -18,6 +18,8 @@ import net.minecraft.item.Items;
 import net.minecraft.entity.projectile.PersistentProjectileEntity;
 import net.minecraft.entity.projectile.ProjectileEntity;
 import net.minecraft.client.gui.screen.Screen;
+import net.minecraft.client.gui.widget.ButtonWidget;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.minecraft.state.property.Properties;
 import net.minecraft.entity.LivingEntity;
 import net.minecraft.entity.Entity;
@@ -249,6 +251,12 @@ public final class ParticleSwarm {
 	/** The key you hold to open the move wheel. Change this one line to use another key, and WHEEL_KEY_NAME to match. */
 	private static final int WHEEL_KEY = GLFW.GLFW_KEY_P;
 	private static final String WHEEL_KEY_NAME = "P";
+	/** The key that opens the Pixel Morph menu. Change this line (and the name) to use another key. */
+	private static final int MENU_KEY = GLFW.GLFW_KEY_RIGHT_SHIFT;
+	private static final String MENU_KEY_NAME = "Right Shift";
+	/** A key "pressed" by a menu button: queued by the click, then held down for exactly one tick. */
+	private static int queuedKey, tapKey;
+	private boolean menuWas;
 	private static final String[] MOVE_NAMES = {"Burst", "Spear", "Storm", "Mine", "Grab"};
 	/** Pixels that are gone until you get them back: from the whole body, from your feet, from your hands. 0 to 1 each. */
 	private float spentBody, spentFeet, spentArms;
@@ -416,6 +424,10 @@ public final class ParticleSwarm {
 	private static final Identifier HEALTH_ID = Identifier.of("particleform", "pixel_health");
 	private int appliedSteps;            // how many blocks the health cut was last set for
 	private int healthTick;
+	private float healthTaken;           // health your blocks took, given back when you recall them (world side only)
+	private int healTick;                // counts how long you have been pulling pixels in
+	private static final int HEAL_EVERY = 10;     // ticks between heals while you hold [ (20 ticks = 1 second)
+	private static final float HEAL_AMOUNT = 1f;  // health per heal: 1 is half a heart
 	private boolean wasGround = true;    // for the ground slam
 	private float airMin;                // fastest fall speed since you left the ground
 	private double airTop;               // highest point since you left the ground
@@ -456,6 +468,14 @@ public final class ParticleSwarm {
 					Math.min(0.25, 0.03 + mob.getMaxHealth() * 0.006)});
 			});
 		}
+		// the menu works in every form, so it is checked even when nothing else needs updating
+		ClientTickEvents.END_CLIENT_TICK.register(mc -> {
+			tapKey = queuedKey;
+			queuedKey = 0;
+			boolean down = mc.currentScreen == null && InputUtil.isKeyPressed(mc.getWindow().getHandle(), MENU_KEY);
+			if (down && !menuWas && mc.player != null) mc.setScreen(new MenuScreen());
+			menuWas = down;
+		});
 		HudRenderCallback.EVENT.register((context, tickCounter) -> {
 			drawBlockBorder(context);
 			drawEnergyBar(context);
@@ -473,7 +493,8 @@ public final class ParticleSwarm {
 		return form != Form.HUMAN || haveForm || !anchorPositions.isEmpty() || !copies.isEmpty() || !trail.isEmpty()
 			|| flightLoss > 0f || !flightTrail.isEmpty()
 			|| !mines.isEmpty() || !debris.isEmpty() || !suck.isEmpty()
-			|| spentBody > 0f || spentFeet > 0f || spentArms > 0f || pendingReturn > 0f;
+			|| spentBody > 0f || spentFeet > 0f || spentArms > 0f || pendingReturn > 0f
+			|| appliedSteps != 0; // keep going until your health has been put back
 	}
 
 	public void reset() {
@@ -487,6 +508,7 @@ public final class ParticleSwarm {
 		anchorStates.clear();
 		anchorPositions.clear();
 		anchorSolid.clear();
+		healthTaken = 0f;
 		copies.clear();
 		trail.clear();
 		mines.clear();
@@ -813,7 +835,7 @@ public final class ParticleSwarm {
 	private void anchorKey(MinecraftClient mc, ClientPlayerEntity p) {
 		long window = mc.getWindow().getHandle();
 		boolean jDown = mc.currentScreen == null && InputUtil.isKeyPressed(window, GLFW.GLFW_KEY_J);
-		boolean kDown = mc.currentScreen == null && InputUtil.isKeyPressed(window, GLFW.GLFW_KEY_K);
+		boolean kDown = keyDown(mc, GLFW.GLFW_KEY_K);
 		boolean jPressed = jDown && !jWas;
 		boolean kPressed = kDown && !kWas;
 		jWas = jDown;
@@ -822,7 +844,7 @@ public final class ParticleSwarm {
 		updateHealth(mc);
 		updateSolid(mc, p);
 
-		boolean bDown = mc.currentScreen == null && InputUtil.isKeyPressed(window, GLFW.GLFW_KEY_B);
+		boolean bDown = keyDown(mc, GLFW.GLFW_KEY_B);
 		boolean bPressed = bDown && !bWas;
 		bWas = bDown;
 		if (bPressed) {
@@ -884,12 +906,24 @@ public final class ParticleSwarm {
 			if (sp == null) return;
 			EntityAttributeInstance inst = sp.getAttributeInstance(EntityAttributes.GENERIC_MAX_HEALTH);
 			if (inst == null) return;
+			float before = sp.getHealth();
 			inst.removeModifier(HEALTH_ID);
 			if (steps > 0) {
 				inst.addTemporaryModifier(new EntityAttributeModifier(HEALTH_ID, -0.2 * steps,
 					EntityAttributeModifier.Operation.ADD_MULTIPLIED_TOTAL));
 			}
-			if (sp.getHealth() > sp.getMaxHealth()) sp.setHealth(sp.getMaxHealth());
+			if (!sp.isAlive()) {
+				healthTaken = 0f;
+				return;
+			}
+			if (before > sp.getMaxHealth()) {
+				healthTaken += before - sp.getMaxHealth(); // remember what the block took
+				sp.setHealth(sp.getMaxHealth());
+			}
+			if (steps == 0 && healthTaken > 0f) {
+				sp.heal(healthTaken); // all blocks are back, so their health is too
+				healthTaken = 0f;
+			}
 		});
 	}
 
@@ -997,7 +1031,7 @@ public final class ParticleSwarm {
 
 	/** N: leave a still copy of your pixels, exactly as they look right now. The oldest goes after 5. */
 	private void copyKey(MinecraftClient mc, ClientPlayerEntity p) {
-		boolean down = mc.currentScreen == null && InputUtil.isKeyPressed(mc.getWindow().getHandle(), GLFW.GLFW_KEY_N);
+		boolean down = keyDown(mc, GLFW.GLFW_KEY_N);
 		boolean pressed = down && !nWas;
 		nWas = down;
 		if (!pressed) return;
@@ -1341,7 +1375,7 @@ public final class ParticleSwarm {
 
 	/** U: switch baby mode. It changes the mob you are right now, or the next one you copy with M. */
 	private void babyKey(MinecraftClient mc, ClientPlayerEntity p) {
-		boolean down = mc.currentScreen == null && InputUtil.isKeyPressed(mc.getWindow().getHandle(), GLFW.GLFW_KEY_U);
+		boolean down = keyDown(mc, GLFW.GLFW_KEY_U);
 		boolean pressed = down && !uWas;
 		uWas = down;
 		if (!pressed) return;
@@ -1592,7 +1626,7 @@ public final class ParticleSwarm {
 
 	/** V: scatter into pixels and dash forward. */
 	private void dashKey(MinecraftClient mc, ClientPlayerEntity p) {
-		boolean down = mc.currentScreen == null && InputUtil.isKeyPressed(mc.getWindow().getHandle(), GLFW.GLFW_KEY_V);
+		boolean down = keyDown(mc, GLFW.GLFW_KEY_V);
 		boolean pressed = down && !vWas;
 		vWas = down;
 		if (!pressed || actionCooldown > 0 || active == 0) return;
@@ -1879,6 +1913,17 @@ public final class ParticleSwarm {
 		}
 	}
 
+	/** Gives you health back, on the world's side. Single player only. */
+	private void heal(MinecraftClient mc, ClientPlayerEntity p, float amount) {
+		MinecraftServer server = mc.getServer();
+		if (server == null) return;
+		java.util.UUID id = p.getUuid();
+		server.execute(() -> {
+			ServerPlayerEntity sp = server.getPlayerManager().getPlayer(id);
+			if (sp != null && sp.isAlive()) sp.heal(amount);
+		});
+	}
+
 	/** Hold I for the shield, O to squeeze and [ to pull your pixels back in. Shield and squeeze use up pixels while held. */
 	private void updateShieldSqueeze(MinecraftClient mc, ClientPlayerEntity p) {
 		long window = mc.getWindow().getHandle();
@@ -1900,10 +1945,13 @@ public final class ParticleSwarm {
 			p.sendMessage(Text.literal("Turn into pixels first (G)"), true);
 		} else if (gPressed && pixelsUp && !free) {
 			p.sendMessage(Text.literal(outRaw() - flightLoss - heartLoss - anchorPositions.size() / (float) BLOCK_STEPS > 0.01f
-				? "Pulling your pixels back in..." : "Your pixels are already full"), true);
+				|| p.getHealth() < p.getMaxHealth()
+				? "Pulling your pixels back in..." : "Your pixels and health are already full"), true);
 		}
+		if (!regenOn) healTick = 0;
 		if (regenOn) {
 			regenDelay = 20;
+			if (++healTick % HEAL_EVERY == 0) heal(mc, p, HEAL_AMOUNT); // pulling pixels in heals you too
 			for (int k = 0; k < 4; k++) {
 				double a = rng.nextDouble() * Math.PI * 2, rad = 2.0 + rng.nextDouble() * 2.2;
 				addSuck(p.getX() + Math.cos(a) * rad, p.getY() + 0.05 + rng.nextDouble() * 0.6, p.getZ() + Math.sin(a) * rad,
@@ -2105,6 +2153,123 @@ public final class ParticleSwarm {
 				return true;
 			}
 			return super.keyReleased(keyCode, scanCode, modifiers);
+		}
+	}
+
+	/** True while a key is held, or for one tick after its menu button is clicked. */
+	private static boolean keyDown(MinecraftClient mc, int key) {
+		return mc.currentScreen == null && (tapKey == key || InputUtil.isKeyPressed(mc.getWindow().getHandle(), key));
+	}
+
+	/** The Pixel Morph menu: pick a form, use a move or an action, or look up the controls. */
+	private static final class MenuScreen extends Screen {
+		private static final String[][] CONTROLS = {
+			{MENU_KEY_NAME + ": this menu", "G: next form", "H: human", "R: burst / clone blast", "X: spear",
+				"Z: storm", "C: mine", "Y: grab", "Hold P: move wheel", "Hold I: shield", "Hold O: squeeze"},
+			{"Hold [: heal and refill", "J: leave a block", "K: recall all", "B: teleport to block", "N: pixel copy",
+				"M: copy a mob", "U: baby mode", "V: dash", "Hold ;: pixel bridge", "]: change size"}};
+		private boolean controls;
+
+		MenuScreen() {
+			super(Text.literal("Pixel Morph"));
+		}
+
+		@Override
+		public boolean shouldPause() {
+			return false;
+		}
+
+		private int top() {
+			return height / 2 - 105;
+		}
+
+		@Override
+		protected void init() {
+			int cx = width / 2, y = top();
+			if (controls) {
+				button("Back", cx - 123, y + 175, 120, () -> flip());
+				button("Close", cx + 3, y + 175, 120, () -> close());
+				return;
+			}
+			Form[] forms = {Form.HUMAN, Form.SWARM, Form.CUBE};
+			String[] formNames = {"Human", "Swarm", "Block"};
+			for (int k = 0; k < forms.length; k++) {
+				Form next = forms[k];
+				button(formNames[k], cx - 123 + k * 83, y + 28, 80, () -> run((s, mc) -> s.setForm(mc.player, next)));
+			}
+			for (int k = 0; k < MOVE_NAMES.length; k++) {
+				int move = k;
+				button(MOVE_NAMES[k], cx - 123 + (k % 3) * 83, y + 66 + (k / 3) * 22, 80,
+					() -> run((s, mc) -> s.useMove(mc, mc.player, move)));
+			}
+			String[] actions = {"Recall all", "Pixel copy", "Dash", "Teleport", "Change size", "Baby mode"};
+			int[] keys = {GLFW.GLFW_KEY_K, GLFW.GLFW_KEY_N, GLFW.GLFW_KEY_V, GLFW.GLFW_KEY_B,
+				GLFW.GLFW_KEY_RIGHT_BRACKET, GLFW.GLFW_KEY_U};
+			for (int k = 0; k < actions.length; k++) {
+				int key = keys[k];
+				boolean needsPixels = key != GLFW.GLFW_KEY_K; // recall also works in human form
+				button(actions[k], cx - 123 + (k % 3) * 83, y + 126 + (k / 3) * 22, 80, () -> run((s, mc) -> {
+					if (needsPixels && s.form == Form.HUMAN) {
+						mc.player.sendMessage(Text.literal("Turn into pixels first (G)"), true);
+					} else {
+						queuedKey = key;
+					}
+				}));
+			}
+			button("Controls", cx - 123, y + 175, 120, () -> flip());
+			button("Close", cx + 3, y + 175, 120, () -> close());
+		}
+
+		private void button(String label, int x, int y, int w, Runnable action) {
+			addDrawableChild(ButtonWidget.builder(Text.literal(label), b -> action.run()).dimensions(x, y, w, 20).build());
+		}
+
+		private void flip() {
+			controls = !controls;
+			clearAndInit();
+		}
+
+		/** Closes the menu, then does what the button says. */
+		private void run(java.util.function.BiConsumer<ParticleSwarm, MinecraftClient> action) {
+			MinecraftClient mc = MinecraftClient.getInstance();
+			mc.setScreen(null);
+			ParticleSwarm s = ParticleSwarm.instance;
+			if (s != null && mc.player != null && mc.player.isAlive() && !mc.player.isSpectator()) action.accept(s, mc);
+		}
+
+		@Override
+		public void renderBackground(DrawContext c, int mx, int my, float delta) {
+			int cx = width / 2, y = top();
+			c.fill(0, 0, width, height, 0x55000000);
+			c.fill(cx - 159, y - 5, cx + 159, y + 203, 0xFF3A4A58);
+			c.fill(cx - 158, y - 4, cx + 158, y + 202, 0xEE101820);
+		}
+
+		@Override
+		public void render(DrawContext c, int mx, int my, float delta) {
+			super.render(c, mx, my, delta);
+			int cx = width / 2, y = top();
+			c.drawCenteredTextWithShadow(textRenderer, Text.literal(controls ? "Controls" : "Pixel Morph"), cx, y + 3, 0xFF8FE3FF);
+			if (controls) {
+				for (int col = 0; col < CONTROLS.length; col++) {
+					for (int k = 0; k < CONTROLS[col].length; k++) {
+						c.drawTextWithShadow(textRenderer, Text.literal(CONTROLS[col][k]), cx - 148 + col * 156, y + 24 + k * 13, 0xFFFFFFFF);
+					}
+				}
+				return;
+			}
+			c.drawCenteredTextWithShadow(textRenderer, Text.literal("Form"), cx, y + 17, 0xFF9AA5AE);
+			c.drawCenteredTextWithShadow(textRenderer, Text.literal("Moves"), cx, y + 55, 0xFF9AA5AE);
+			c.drawCenteredTextWithShadow(textRenderer, Text.literal("Actions"), cx, y + 115, 0xFF9AA5AE);
+		}
+
+		@Override
+		public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
+			if (keyCode == MENU_KEY) {
+				close();
+				return true;
+			}
+			return super.keyPressed(keyCode, scanCode, modifiers);
 		}
 	}
 
@@ -3751,7 +3916,7 @@ public final class ParticleSwarm {
 
 	/** ] cycles your size in Swarm form: normal, tiny, giant. Single player only. */
 	private void sizeKey(MinecraftClient mc, ClientPlayerEntity p) {
-		boolean down = mc.currentScreen == null && InputUtil.isKeyPressed(mc.getWindow().getHandle(), GLFW.GLFW_KEY_RIGHT_BRACKET);
+		boolean down = keyDown(mc, GLFW.GLFW_KEY_RIGHT_BRACKET);
 		boolean pressed = down && !sizeWas;
 		sizeWas = down;
 		if (!pressed) return;
