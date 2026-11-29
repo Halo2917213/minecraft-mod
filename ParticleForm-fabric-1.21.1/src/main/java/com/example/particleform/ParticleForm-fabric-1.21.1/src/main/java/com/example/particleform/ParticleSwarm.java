@@ -258,20 +258,38 @@ public final class ParticleSwarm {
 	private static int queuedKey, tapKey;
 	private boolean menuWas;
 	private static final String[] MOVE_NAMES = {"Burst", "Spear", "Storm", "Mine", "Grab"};
-	// ---- pixels you send away and steer with your crosshair: nanobots ( , ) or a sand wave ( . ). Hold ' to attack.
-	private static final int BOTS_KEY = GLFW.GLFW_KEY_COMMA, SAND_KEY = GLFW.GLFW_KEY_PERIOD, ATTACK_KEY = GLFW.GLFW_KEY_APOSTROPHE;
-	private static final int BOTS = 1, SAND = 2;
-	private static final float BOTS_SHARE = 0.15f, SAND_SHARE = 0.40f; // how much of your pixels each one takes
-	private static final int BOTS_COUNT = 260, SAND_COUNT = 1300;
+	// ---- nanobots you send away and steer with your crosshair ( , then hold ' to attack) and the automatic defence ( . )
+	private static final int BOTS_KEY = GLFW.GLFW_KEY_COMMA, DEFENCE_KEY = GLFW.GLFW_KEY_PERIOD, ATTACK_KEY = GLFW.GLFW_KEY_APOSTROPHE;
+	private static final float BOTS_SHARE = 0.15f;       // how much of your pixels the nanobots take
+	private static final int BOTS_COUNT = 260;
 	private static final double CLOUD_RANGE = 24.0;      // how far you can send them
 	private static final float BITE_DAMAGE = 3f;         // nanobots, every half second
-	private static final int COFFIN_TICKS = 60;          // longest the sand can hold a mob before it crushes
-	private int cloudMode;                               // 0 nothing sent, BOTS or SAND
-	private int cloudN, cloudAge, coffinId = -1, coffinTicks, coffinWait;
-	private boolean cloudAttack, botsWas, sandWas;
+	private boolean cloudOut;                            // true while the nanobots are away
+	private int cloudAge;
+	private boolean cloudAttack, botsWas;
 	private Vec3d cloudAt;                               // the middle of the cloud
-	private final double[][] cp = new double[SAND_COUNT][3], cOld = new double[SAND_COUNT][3], cv = new double[SAND_COUNT][3];
-	private final float[][] cc = new float[SAND_COUNT][3];
+	private final double[][] cp = new double[BOTS_COUNT][3], cOld = new double[BOTS_COUNT][3], cv = new double[BOTS_COUNT][3];
+	private final float[][] cc = new float[BOTS_COUNT][3];
+	/** Pixels the defence burns every tick it is on: 0.001 is 2% a second. */
+	private static final float DEFENCE_DRAIN = 0.001f;
+	private static final float GUARD_SHARE = 0.08f;      // pixels in each wall while it is out of your body
+	private static final int GUARD_BOTS = 130, MAX_GUARDS = 4, RING_BOTS = 28;
+	private static final int GUARD_STAY = 18, GUARD_BACK = 14; // ticks at the wall, then ticks flying home
+	private boolean defenceOn, defenceWas;
+	private int defenceAge;
+	private final java.util.ArrayList<Guard> guards = new java.util.ArrayList<>();
+	/** Set while the defence can block (read by the damage hook on the world's side). */
+	private static volatile java.util.UUID guardPlayer;
+	/** Where blocked attacks came from: x, y, z. */
+	private static final java.util.concurrent.ConcurrentLinkedQueue<double[]> guardHits = new java.util.concurrent.ConcurrentLinkedQueue<>();
+
+	/** One wall of nanobots. Positions are measured from your feet, so the wall moves with you. */
+	private static final class Guard {
+		Vec3d dir;
+		int age;
+		final double[][] at = new double[GUARD_BOTS][3], old = new double[GUARD_BOTS][3], home = new double[GUARD_BOTS][3];
+		final float[][] colour = new float[GUARD_BOTS][3];
+	}
 	/** Pixels that are gone until you get them back: from the whole body, from your feet, from your hands. 0 to 1 each. */
 	private float spentBody, spentFeet, spentArms;
 	/** Pixels away because a move is running right now. They are back the moment it stops. */
@@ -468,6 +486,17 @@ public final class ParticleSwarm {
 				if (shield != null && entity.getUuid().equals(shield) && source.getSource() instanceof ProjectileEntity shot) {
 					Vec3d rel = shot.getPos().subtract(entity.getPos());
 					if (rel.x * shieldFwdX + rel.z * shieldFwdZ > 0) return false;
+				}
+				// the nanobot defence blocks mobs and their shots from every side
+				java.util.UUID guard = guardPlayer;
+				if (guard != null && entity.getUuid().equals(guard) && source.getAttacker() != entity
+						&& (source.getAttacker() instanceof MobEntity || source.getSource() instanceof ProjectileEntity)) {
+					Entity threat = source.getSource() != null ? source.getSource() : source.getAttacker();
+					Vec3d from = threat.getBoundingBox().getCenter();
+					// a shot is already on top of you, so look back along its path
+					if (threat instanceof ProjectileEntity) from = from.subtract(threat.getVelocity().multiply(3.0));
+					if (guardHits.size() < 20) guardHits.add(new double[] {from.x, from.y, from.z});
+					return false;
 				}
 				return !(calm != null && entity.getUuid().equals(calm) && source.getAttacker() instanceof MobEntity);
 			});
@@ -1682,8 +1711,11 @@ public final class ParticleSwarm {
 		shieldAge = squeezeAge = 0;
 		shieldHits.clear();
 		shieldPlayer = null;
-		cloudMode = 0;
-		coffinId = -1;
+		cloudOut = false;
+		defenceOn = false;
+		guards.clear();
+		guardHits.clear();
+		guardPlayer = null;
 	}
 
 	/** Reads the move keys and keeps mines, explosions, the storm and the grab going. */
@@ -1717,6 +1749,7 @@ public final class ParticleSwarm {
 		updatePixels(mc, p);
 		updateShieldSqueeze(mc, p);
 		updateCloud(mc, p);
+		updateDefence(mc, p);
 		updateSteal(mc, p);
 		updateFlyView(p);
 		if (stormTicks > 0) updateStorm(mc, p);
@@ -1798,7 +1831,7 @@ public final class ParticleSwarm {
 	private float outRaw() {
 		return flightLoss + spentBody + spentFeet + ARM_SHARE * spentArms + holdBody + ARM_SHARE * holdArms + heartLoss + pendingReturn
 			+ copies.size() * COPY_PIXELS + mines.size() * MINE_PIXELS + anchorPositions.size() * (1f / BLOCK_STEPS)
-			+ (shieldOn ? shieldSlots / 20f : 0f) + cloudShare();
+			+ (shieldOn ? shieldSlots / 20f : 0f) + cloudShare() + guardShare();
 	}
 
 	/** The share of your pixels that are free to use right now, 0 to 1. */
@@ -1839,7 +1872,7 @@ public final class ParticleSwarm {
 			spentFeet = Math.max(0f, spentFeet - rate);
 			spentArms = Math.max(0f, spentArms - rate * 2f);
 		}
-		lostRandom = MathHelper.clamp(flightLoss + spentBody + holdBody + heartLoss + copies.size() * COPY_PIXELS + cloudShare(), 0f, 1f);
+		lostRandom = MathHelper.clamp(flightLoss + spentBody + holdBody + heartLoss + copies.size() * COPY_PIXELS + cloudShare() + guardShare(), 0f, 1f);
 		lostFeet = MathHelper.clamp(spentFeet + mines.size() * MINE_PIXELS, 0f, 1f);
 		lostArms = MathHelper.clamp(spentArms + holdArms, 0f, 1f);
 	}
@@ -1958,11 +1991,13 @@ public final class ParticleSwarm {
 		boolean gPressed = gRaw && !regenWas;
 		regenWas = gRaw;
 		boolean pixelsUp = form != Form.HUMAN && haveForm && active > 0 && p.isAlive() && !p.isSpectator();
-		regenOn = pixelsUp && gRaw && !free && !shieldOn;
+		regenOn = pixelsUp && gRaw && !free && !shieldOn && !defenceOn;
 		if (gPressed && !pixelsUp && p.isAlive() && !p.isSpectator()) {
 			p.sendMessage(Text.literal("Turn into pixels first (G)"), true);
+		} else if (gPressed && pixelsUp && !free && defenceOn) {
+			p.sendMessage(Text.literal("Turn the defence off (.) to refill"), true);
 		} else if (gPressed && pixelsUp && !free) {
-			p.sendMessage(Text.literal(outRaw() - flightLoss - heartLoss - cloudShare() - anchorPositions.size() / (float) BLOCK_STEPS > 0.01f
+			p.sendMessage(Text.literal(outRaw() - flightLoss - heartLoss - cloudShare() - guardShare() - anchorPositions.size() / (float) BLOCK_STEPS > 0.01f
 				|| p.getHealth() < p.getMaxHealth()
 				? "Pulling your pixels back in..." : "Your pixels and health are already full"), true);
 		}
@@ -2174,51 +2209,43 @@ public final class ParticleSwarm {
 		}
 	}
 
-	// ------------------------------------------------------- nanobots and sand
+	// ------------------------------------------------------- nanobots
 
 	private float cloudShare() {
-		return cloudMode == BOTS ? BOTS_SHARE : cloudMode == SAND ? SAND_SHARE : 0f;
+		return cloudOut ? BOTS_SHARE : 0f;
 	}
 
-	/** Reads the keys, steers the cloud towards your crosshair and lets it attack. */
+	/** Reads the key, steers the nanobots towards your crosshair and lets them attack. */
 	private void updateCloud(MinecraftClient mc, ClientPlayerEntity p) {
-		boolean botsDown = keyDown(mc, BOTS_KEY), sandDown = keyDown(mc, SAND_KEY);
-		boolean botsPressed = botsDown && !botsWas, sandPressed = sandDown && !sandWas;
+		boolean botsDown = keyDown(mc, BOTS_KEY);
+		boolean botsPressed = botsDown && !botsWas;
 		botsWas = botsDown;
-		sandWas = sandDown;
-		if (coffinWait > 0) coffinWait--;
 
-		if ((botsPressed || sandPressed) && p.isAlive() && !p.isSpectator()) {
-			int wanted = botsPressed ? BOTS : SAND;
+		if (botsPressed && p.isAlive() && !p.isSpectator()) {
 			if (form == Form.HUMAN || !haveForm || active <= 0) {
 				p.sendMessage(Text.literal("Turn into pixels first (G)"), true);
 			} else if (mc.getServer() == null) {
-				p.sendMessage(Text.literal("Nanobots and sand work in single player only"), true);
-			} else if (cloudMode == wanted) {
+				p.sendMessage(Text.literal("Nanobots work in single player only"), true);
+			} else if (cloudOut) {
 				recallCloud();
 				p.sendMessage(Text.literal("Pixels coming back"), true);
+			} else if (!freeEnergy(p) && have() < BOTS_SHARE) {
+				p.sendMessage(Text.literal("Not enough pixels (needs " + (int) (BOTS_SHARE * 100) + "%)"), true);
 			} else {
-				float need = wanted == BOTS ? BOTS_SHARE : SAND_SHARE;
-				if (!freeEnergy(p) && have() + cloudShare() < need) {
-					p.sendMessage(Text.literal("Not enough pixels (needs " + (int) (need * 100) + "%)"), true);
-				} else {
-					recallCloud();
-					sendCloud(p, wanted);
-					p.sendMessage(Text.literal((wanted == BOTS ? "Nanobots sent" : "Sand wave sent") + " - aim to steer, hold ' to attack"), true);
-				}
+				sendCloud(p);
+				p.sendMessage(Text.literal("Nanobots sent - aim to steer, hold ' to attack"), true);
 			}
 		}
-		if (cloudMode == 0) return;
+		if (!cloudOut) return;
 
 		cloudAge++;
-		boolean attack = keyDown(mc, ATTACK_KEY);
-		cloudAttack = attack;
+		cloudAttack = keyDown(mc, ATTACK_KEY);
 
 		// where you are pointing: a mob if one is under the crosshair, otherwise the block or the empty air
 		Vec3d eye = p.getEyePos();
 		Vec3d look = p.getRotationVec(1f);
 		Vec3d far = p.raycast(CLOUD_RANGE, 1f, false).getPos();
-		Vec3d aim = far.subtract(look.multiply(cloudMode == SAND ? 0.9 : 0.4));
+		Vec3d aim = far.subtract(look.multiply(0.4));
 		double nearest = Double.MAX_VALUE;
 		for (MobEntity mob : mc.world.getEntitiesByClass(MobEntity.class, new Box(eye, far).expand(1.0),
 				m -> m.isAlive() && !isPet(m, p))) {
@@ -2228,86 +2255,29 @@ public final class ParticleSwarm {
 			}
 		}
 
-		Entity held = coffinId < 0 ? null : mc.world.getEntityById(coffinId);
-		if (held != null && !held.isAlive()) held = null;
-		if (held == null) coffinId = -1;
-		if (held != null) aim = held.getBoundingBox().getCenter(); // the sand stays wrapped around its catch
-
 		Vec3d to = aim.subtract(cloudAt);
 		double len = to.length();
 		if (len > 0.001) {
-			double step = Math.min(len * 0.3, cloudMode == BOTS ? 1.1 : 0.8);
+			double step = Math.min(len * 0.3, 1.1);
 			cloudAt = cloudAt.add(to.multiply(step / len));
 		}
 
-		if (cloudMode == BOTS) {
-			if (attack && cloudAge % 10 == 0) {
-				blast(mc, p, cloudAt, 2.0, BITE_DAMAGE, 0.15);
-				for (int k = 0; k < 14; k++) {
-					int i = rng.nextInt(cloudN);
-					addDebris(cp[i][0], cp[i][1], cp[i][2], 0.6f, 0.95f, 1f, 0.25);
-				}
+		if (cloudAttack && cloudAge % 10 == 0) {
+			blast(mc, p, cloudAt, 2.0, BITE_DAMAGE, 0.15);
+			for (int k = 0; k < 14; k++) {
+				int i = rng.nextInt(BOTS_COUNT);
+				addDebris(cp[i][0], cp[i][1], cp[i][2], 0.6f, 0.95f, 1f, 0.25);
 			}
-		} else {
-			updateCoffin(mc, p, attack, held);
 		}
-		moveCloud(p, held);
-	}
-
-	/** Sand attack: hold ' to wrap the mob nearest the sand and hold it still, let go to crush it. */
-	private void updateCoffin(MinecraftClient mc, ClientPlayerEntity p, boolean attack, Entity held) {
-		if (coffinId < 0) {
-			if (!attack || coffinWait > 0) return;
-			double best = 3.0 * 3.0;
-			for (MobEntity mob : mc.world.getEntitiesByClass(MobEntity.class, new Box(cloudAt, cloudAt).expand(3.0),
-					m -> m.isAlive() && !isPet(m, p))) {
-				double d = mob.getBoundingBox().getCenter().squaredDistanceTo(cloudAt);
-				if (d < best) {
-					best = d;
-					coffinId = mob.getId();
-					coffinTicks = 0;
-				}
-			}
-			return;
-		}
-		if (held == null) return;
-		coffinTicks++;
-		boolean crush = !attack || coffinTicks >= COFFIN_TICKS;
-		// the longer it was held, the harder the crush
-		float damage = 4f + 14f * Math.min(1f, coffinTicks / (float) COFFIN_TICKS);
-		MinecraftServer server = mc.getServer();
-		if (server == null) return;
-		final java.util.UUID id = p.getUuid();
-		final int mobId = coffinId;
-		final boolean lift = coffinTicks < 14;
-		server.execute(() -> {
-			ServerPlayerEntity sp = server.getPlayerManager().getPlayer(id);
-			if (sp == null || !(sp.getServerWorld().getEntityById(mobId) instanceof MobEntity mob)) return;
-			if (mob.getMaxHealth() <= 100f) { // bosses are too strong to hold
-				mob.setVelocity(0, lift ? 0.07 : 0.0, 0);
-				mob.velocityModified = true;
-				mob.fallDistance = 0f;
-			}
-			if (crush) mob.damage(sp.getDamageSources().playerAttack(sp), damage);
-		});
-		if (crush) {
-			for (int k = 0; k < 90; k++) {
-				int i = rng.nextInt(cloudN);
-				addDebris(cp[i][0], cp[i][1], cp[i][2], cc[i][0], cc[i][1], cc[i][2], 0.6);
-			}
-			coffinId = -1;
-			coffinWait = 30;
-		}
+		moveCloud();
 	}
 
 	/** Your pixels leave your body and gather into the cloud. */
-	private void sendCloud(ClientPlayerEntity p, int mode) {
-		cloudMode = mode;
-		cloudN = mode == BOTS ? BOTS_COUNT : SAND_COUNT;
+	private void sendCloud(ClientPlayerEntity p) {
+		cloudOut = true;
 		cloudAge = 0;
-		coffinId = -1;
 		cloudAt = p.getPos().add(0, 1.0, 0).add(p.getRotationVec(1f));
-		for (int k = 0; k < cloudN; k++) {
+		for (int k = 0; k < BOTS_COUNT; k++) {
 			int i = rng.nextInt(active);
 			cp[k][0] = cOld[k][0] = x[i];
 			cp[k][1] = cOld[k][1] = y[i];
@@ -2321,58 +2291,27 @@ public final class ParticleSwarm {
 
 	/** The sent pixels stream back into your body. */
 	private void recallCloud() {
-		if (cloudMode == 0) return;
-		float share = cloudShare();
-		int step = Math.max(1, cloudN / 130);
-		int count = (cloudN + step - 1) / step;
-		cloudMode = 0;
-		coffinId = -1;
-		pendingReturn += share;
-		for (int k = 0; k < cloudN; k += step) {
-			addSuck(cp[k][0], cp[k][1], cp[k][2], cc[k][0], cc[k][1], cc[k][2], share / count, 1);
+		if (!cloudOut) return;
+		cloudOut = false;
+		int step = 2;
+		int count = (BOTS_COUNT + step - 1) / step;
+		pendingReturn += BOTS_SHARE;
+		for (int k = 0; k < BOTS_COUNT; k += step) {
+			addSuck(cp[k][0], cp[k][1], cp[k][2], cc[k][0], cc[k][1], cc[k][2], BOTS_SHARE / count, 1);
 		}
 	}
 
-	/** Each pixel chases its own spot in the cloud, so the whole thing flows. */
-	private void moveCloud(ClientPlayerEntity p, Entity held) {
-		Vec3d from = p.getPos().add(0, 0.8, 0);
-		for (int i = 0; i < cloudN; i++) {
+	/** Small fast machines circling on their own tilted paths; tighter and faster when attacking. */
+	private void moveCloud() {
+		for (int i = 0; i < BOTS_COUNT; i++) {
 			double f = (i * 0.618034) % 1.0, f2 = (i * 0.754877) % 1.0, f3 = (i * 0.569840) % 1.0;
-			double gx, gy, gz;
-			if (cloudMode == BOTS) {
-				// small fast machines circling on their own tilted paths; tighter and faster when attacking
-				double spin = cloudAge * (0.16 + f2 * 0.22) * (cloudAttack ? 2.2 : 1.0) * (i % 2 == 0 ? 1 : -1);
-				double ang = i * 2.399963 + spin;
-				double rad = (0.2 + f * 0.7) * (cloudAttack ? 0.65 + 0.35 * Math.sin(cloudAge * 0.9 + i) : 1.0);
-				gx = cloudAt.x + Math.cos(ang) * rad;
-				gy = cloudAt.y + Math.sin(ang + f3 * 6.283) * rad * 0.65;
-				gz = cloudAt.z + Math.sin(ang) * rad;
-			} else if (held != null) {
-				// a tightening shell of sand around the mob
-				double close = Math.min(1.0, coffinTicks / 25.0);
-				double ang = i * 2.399963 + cloudAge * 0.25;
-				double rad = held.getWidth() * 0.6 + 0.2 + (1.0 - close) * 0.9 + f2 * 0.12;
-				double edge = f > 0.88 || f < 0.12 ? 0.55 : 1.0; // closes over the top and bottom
-				gx = held.getX() + Math.cos(ang) * rad * edge;
-				gy = held.getY() - 0.1 + f * (held.getHeight() + 0.35);
-				gz = held.getZ() + Math.sin(ang) * rad * edge;
-			} else if (i % 4 == 0) {
-				// a river of sand pouring from you to the main mass
-				double along = (f + cloudAge * 0.035) % 1.0;
-				double wave = Math.sin(along * 9.0 - cloudAge * 0.3) * 0.35 * Math.sin(along * Math.PI);
-				gx = from.x + (cloudAt.x - from.x) * along + wave + (f2 - 0.5) * 0.3;
-				gy = from.y + (cloudAt.y - from.y) * along + Math.sin(along * Math.PI) * 0.6 + (f3 - 0.5) * 0.25;
-				gz = from.z + (cloudAt.z - from.z) * along - wave + (f2 - 0.5) * 0.3;
-			} else {
-				// the main mass: a rolling, flattened swirl
-				double ang = i * 2.399963 + cloudAge * (0.08 + (1.0 - f) * 0.12);
-				double rad = 0.15 + Math.sqrt(f) * 1.35;
-				double roll = Math.sin(ang * 2.0 + cloudAge * 0.2) * 0.25;
-				gx = cloudAt.x + Math.cos(ang) * rad;
-				gy = cloudAt.y + (f2 - 0.5) * 0.8 * (1.2 - f) + roll * f;
-				gz = cloudAt.z + Math.sin(ang) * rad;
-			}
-			double pull = (cloudMode == BOTS ? 0.16 : 0.12) + f3 * 0.14;
+			double spin = cloudAge * (0.16 + f2 * 0.22) * (cloudAttack ? 2.2 : 1.0) * (i % 2 == 0 ? 1 : -1);
+			double ang = i * 2.399963 + spin;
+			double rad = (0.2 + f * 0.7) * (cloudAttack ? 0.65 + 0.35 * Math.sin(cloudAge * 0.9 + i) : 1.0);
+			double gx = cloudAt.x + Math.cos(ang) * rad;
+			double gy = cloudAt.y + Math.sin(ang + f3 * 6.283) * rad * 0.65;
+			double gz = cloudAt.z + Math.sin(ang) * rad;
+			double pull = 0.16 + f3 * 0.14;
 			double[] at = cp[i], v = cv[i];
 			cOld[i][0] = at[0];
 			cOld[i][1] = at[1];
@@ -2387,19 +2326,215 @@ public final class ParticleSwarm {
 	}
 
 	private void drawCloud(MatrixStack matrices, Vec3d cam, float delta) {
-		if (cloudMode == 0) return;
+		if (!cloudOut) return;
 		Matrix4f m = matrices.peek().getPositionMatrix();
 		BufferBuilder buf = Tessellator.getInstance().begin(VertexFormat.DrawMode.QUADS, VertexFormats.POSITION_COLOR);
 		for (int k = 0; k < 4; k++) buf.vertex(m, 0f, 0f, 0f).color(0f, 0f, 0f, 1f);
-		for (int i = 0; i < cloudN; i++) {
+		for (int i = 0; i < BOTS_COUNT; i++) {
 			float cx = (float) (cOld[i][0] + (cp[i][0] - cOld[i][0]) * delta - cam.x);
 			float cy = (float) (cOld[i][1] + (cp[i][1] - cOld[i][1]) * delta - cam.y);
 			float cz = (float) (cOld[i][2] + (cp[i][2] - cOld[i][2]) * delta - cam.z);
 			// a few nanobots blink blue
-			boolean glint = cloudMode == BOTS && (i + cloudAge / 3) % 11 == 0;
+			boolean glint = (i + cloudAge / 3) % 11 == 0;
 			float shade = (0.82f + 0.18f * (i % 5) / 4f) * light;
-			cube(buf, m, cx, cy, cz, cloudMode == BOTS ? 0.026f : 0.045f,
+			cube(buf, m, cx, cy, cz, 0.026f,
 				glint ? 0.5f : cc[i][0] * shade, glint ? 0.95f : cc[i][1] * shade, glint ? 1f : cc[i][2] * shade);
+		}
+		RenderSystem.setShader(GameRenderer::getPositionColorProgram);
+		RenderSystem.disableCull();
+		RenderSystem.disableBlend();
+		RenderSystem.enableDepthTest();
+		BufferRenderer.drawWithGlobalProgram(buf.end());
+		RenderSystem.enableCull();
+	}
+
+	// ------------------------------------------------------- the nanobot defence
+
+	private float guardShare() {
+		return guards.size() * GUARD_SHARE;
+	}
+
+	/** . turns the defence on or off. While on it drains your pixels and walls fly to wherever an attack comes from. */
+	private void updateDefence(MinecraftClient mc, ClientPlayerEntity p) {
+		boolean down = keyDown(mc, DEFENCE_KEY);
+		boolean pressed = down && !defenceWas;
+		defenceWas = down;
+		boolean free = freeEnergy(p);
+		boolean pixels = form != Form.HUMAN && haveForm && active > 0 && p.isAlive() && !p.isSpectator();
+
+		if (pressed && p.isAlive() && !p.isSpectator()) {
+			if (!pixels) {
+				p.sendMessage(Text.literal("Turn into pixels first (G)"), true);
+			} else if (mc.getServer() == null) {
+				p.sendMessage(Text.literal("The defence works in single player only"), true);
+			} else if (defenceOn) {
+				defenceOn = false;
+				p.sendMessage(Text.literal("Defence off"), true);
+			} else if (!free && have() < GUARD_SHARE + 0.02f) {
+				p.sendMessage(Text.literal("Not enough pixels for the defence (needs 10%)"), true);
+			} else {
+				defenceOn = true;
+				defenceAge = 0;
+				p.sendMessage(Text.literal("Nanobot defence on"), true);
+			}
+		}
+
+		if (defenceOn) {
+			defenceAge++;
+			if (!free) {
+				spentBody = Math.min(1f, spentBody + DEFENCE_DRAIN);
+				regenDelay = Math.max(regenDelay, 40);
+				// it stops when there is not enough left to build a wall
+				float left = have() + guardShare();
+				if (left < GUARD_SHARE) {
+					defenceOn = false;
+					p.sendMessage(Text.literal("Out of pixels - defence off"), true);
+				}
+			}
+		}
+		boolean canBlock = defenceOn && pixels && mc.getServer() != null
+			&& (free || !guards.isEmpty() || have() >= GUARD_SHARE);
+		if (canBlock) guardPlayer = p.getUuid();
+		else if (p.getUuid().equals(guardPlayer)) guardPlayer = null;
+
+		Vec3d feet = p.getPos();
+		double[] hit;
+		while ((hit = guardHits.poll()) != null) {
+			if (!defenceOn || !pixels) continue;
+			Guard wall = raiseGuard(p, new Vec3d(hit[0], hit[1], hit[2]));
+			if (wall == null) continue;
+			// sparks where the attack strikes the wall
+			for (int k = 0; k < 18; k++) {
+				addDebris(feet.x + wall.dir.x * 1.35, feet.y + 1.1 + wall.dir.y, feet.z + wall.dir.z * 1.35, 0.55f, 0.95f, 1f, 0.35);
+			}
+			double yaw = Math.toRadians(p.getYaw());
+			double ahead = -Math.sin(yaw) * wall.dir.x + Math.cos(yaw) * wall.dir.z;
+			double right = -Math.cos(yaw) * wall.dir.x - Math.sin(yaw) * wall.dir.z;
+			String side = Math.abs(ahead) >= Math.abs(right) ? (ahead > 0 ? "in front" : "behind") : (right > 0 ? "on your right" : "on your left");
+			p.sendMessage(Text.literal("Nanobots blocked an attack " + side), true);
+		}
+
+		// arrows and fireballs on their way: send the wall out early so it is there to meet them
+		if (canBlock) {
+			for (ProjectileEntity shot : mc.world.getEntitiesByClass(ProjectileEntity.class, p.getBoundingBox().expand(7.0),
+					s -> s.isAlive() && s.getOwner() != p)) {
+				Vec3d motion = shot.getPos().subtract(shot.prevX, shot.prevY, shot.prevZ);
+				Vec3d toYou = p.getBoundingBox().getCenter().subtract(shot.getPos());
+				if (motion.lengthSquared() > 0.1 && motion.normalize().dotProduct(toYou.normalize()) > 0.9) {
+					raiseGuard(p, shot.getPos());
+				}
+			}
+		}
+
+		java.util.Iterator<Guard> it = guards.iterator();
+		while (it.hasNext()) {
+			Guard wall = it.next();
+			wall.age++;
+			if (wall.age > GUARD_STAY + GUARD_BACK) {
+				it.remove(); // home again
+				continue;
+			}
+			moveGuard(wall, wall.age > GUARD_STAY || !defenceOn);
+		}
+	}
+
+	/** Sends a wall towards a threat. A wall already facing that way just stays out longer. */
+	private Guard raiseGuard(ClientPlayerEntity p, Vec3d threat) {
+		Vec3d to = threat.subtract(p.getPos().add(0, 1.1, 0));
+		double flat = Math.hypot(to.x, to.z);
+		double high = MathHelper.clamp(to.y / Math.max(0.5, to.length()), -0.5, 0.8);
+		double yaw = Math.toRadians(p.getYaw());
+		double fx = flat < 0.05 ? -Math.sin(yaw) : to.x / flat, fz = flat < 0.05 ? Math.cos(yaw) : to.z / flat;
+		double level = Math.sqrt(1.0 - high * high);
+		Vec3d dir = new Vec3d(fx * level, high, fz * level);
+
+		Guard oldest = null;
+		for (Guard wall : guards) {
+			if (wall.dir.dotProduct(dir) > 0.75) {
+				wall.dir = dir;
+				wall.age = Math.min(wall.age, 4);
+				return wall;
+			}
+			if (oldest == null || wall.age > oldest.age) oldest = wall;
+		}
+		if (guards.size() >= MAX_GUARDS || (!freeEnergy(p) && have() < GUARD_SHARE)) {
+			if (oldest == null) return null;
+			oldest.dir = dir; // swing the oldest wall round
+			oldest.age = 0;
+			return oldest;
+		}
+		Guard wall = new Guard();
+		wall.dir = dir;
+		for (int k = 0; k < GUARD_BOTS; k++) {
+			int i = rng.nextInt(active);
+			wall.home[k][0] = x[i] - p.getX();
+			wall.home[k][1] = y[i] - p.getY();
+			wall.home[k][2] = z[i] - p.getZ();
+			for (int a = 0; a < 3; a++) wall.at[k][a] = wall.old[k][a] = wall.home[k][a];
+			wall.colour[k][0] = r[i];
+			wall.colour[k][1] = g[i];
+			wall.colour[k][2] = b[i];
+		}
+		guards.add(wall);
+		return wall;
+	}
+
+	/** Pixels race out to form a curved disc facing the threat, then stream back into your body. */
+	private void moveGuard(Guard wall, boolean goingHome) {
+		Vec3d d = wall.dir;
+		Vec3d side = d.crossProduct(new Vec3d(0, 1, 0)).normalize();
+		Vec3d up = side.crossProduct(d).normalize();
+		for (int k = 0; k < GUARD_BOTS; k++) {
+			double f = (k + 0.5) / GUARD_BOTS, f3 = (k * 0.569840) % 1.0;
+			double gx, gy, gz;
+			if (goingHome) {
+				gx = wall.home[k][0];
+				gy = wall.home[k][1];
+				gz = wall.home[k][2];
+			} else {
+				double ang = k * 2.399963 + wall.age * 0.05;
+				double rad = Math.sqrt(f) * 0.95;
+				double out = 1.35 - rad * rad * 0.35 + Math.sin(wall.age * 0.7 + k * 0.4) * 0.04;
+				double u = Math.cos(ang) * rad, v = Math.sin(ang) * rad;
+				gx = d.x * out + side.x * u + up.x * v;
+				gy = 1.1 + d.y * out + side.y * u + up.y * v;
+				gz = d.z * out + side.z * u + up.z * v;
+			}
+			// each pixel has its own speed, so you can see them stream out and back
+			double pull = goingHome ? 0.18 + f3 * 0.22 : 0.35 + f3 * 0.35;
+			double[] at = wall.at[k];
+			for (int a = 0; a < 3; a++) wall.old[k][a] = at[a];
+			at[0] += (gx - at[0]) * pull;
+			at[1] += (gy - at[1]) * pull;
+			at[2] += (gz - at[2]) * pull;
+		}
+	}
+
+	/** The walls, plus a small ring of bots on patrol so you can see the defence is on. */
+	private void drawDefence(MinecraftClient mc, MatrixStack matrices, Vec3d cam, float delta) {
+		if ((!defenceOn && guards.isEmpty()) || mc.player == null || !haveForm) return;
+		Vec3d feet = mc.player.getLerpedPos(delta);
+		double bx = feet.x - cam.x, by = feet.y - cam.y, bz = feet.z - cam.z;
+		Matrix4f m = matrices.peek().getPositionMatrix();
+		BufferBuilder buf = Tessellator.getInstance().begin(VertexFormat.DrawMode.QUADS, VertexFormats.POSITION_COLOR);
+		for (int k = 0; k < 4; k++) buf.vertex(m, 0f, 0f, 0f).color(0f, 0f, 0f, 1f);
+		for (Guard wall : guards) {
+			for (int k = 0; k < GUARD_BOTS; k++) {
+				double[] at = wall.at[k], old = wall.old[k];
+				boolean glint = (k + wall.age) % 6 == 0;
+				cube(buf, m, (float) (bx + old[0] + (at[0] - old[0]) * delta), (float) (by + old[1] + (at[1] - old[1]) * delta),
+					(float) (bz + old[2] + (at[2] - old[2]) * delta), 0.04f,
+					glint ? 0.5f : wall.colour[k][0] * light, glint ? 0.95f : wall.colour[k][1] * light, glint ? 1f : wall.colour[k][2] * light);
+			}
+		}
+		if (defenceOn) {
+			double time = defenceAge + delta;
+			for (int k = 0; k < RING_BOTS; k++) {
+				double ang = k * Math.PI * 2 / RING_BOTS + time * 0.09;
+				double bob = Math.sin(time * 0.15 + k * 0.9) * 0.18;
+				cube(buf, m, (float) (bx + Math.cos(ang) * 0.95), (float) (by + 0.45 + bob), (float) (bz + Math.sin(ang) * 0.95),
+					0.025f, 0.5f, 0.95f, 1f);
+			}
 		}
 		RenderSystem.setShader(GameRenderer::getPositionColorProgram);
 		RenderSystem.disableCull();
@@ -2419,7 +2554,7 @@ public final class ParticleSwarm {
 		private static final String[][] CONTROLS = {
 			{MENU_KEY_NAME + ": this menu", "G: next form", "H: human", "R: burst / clone blast", "X: spear",
 				"Z: storm", "C: mine", "Y: grab", "Hold P: move wheel", "Hold I: shield", "Hold O: squeeze",
-				", (comma): nanobots", ". (period): sand wave"},
+				", (comma): nanobots", ". (period): defence"},
 			{"Hold [: heal and refill", "J: leave a block", "K: recall all", "B: teleport to block", "N: pixel copy",
 				"M: copy a mob", "U: baby mode", "V: dash", "Hold ;: pixel bridge", "]: change size", "Hold ': swarm attack"}};
 		private boolean controls;
@@ -2456,9 +2591,9 @@ public final class ParticleSwarm {
 				button(MOVE_NAMES[k], cx - 123 + (k % 3) * 83, y + 66 + (k / 3) * 22, 80,
 					() -> run((s, mc) -> s.useMove(mc, mc.player, move)));
 			}
-			String[] actions = {"Recall all", "Pixel copy", "Dash", "Teleport", "Change size", "Baby mode", "Nanobots", "Sand wave"};
+			String[] actions = {"Recall all", "Pixel copy", "Dash", "Teleport", "Change size", "Baby mode", "Nanobots", "Defence"};
 			int[] keys = {GLFW.GLFW_KEY_K, GLFW.GLFW_KEY_N, GLFW.GLFW_KEY_V, GLFW.GLFW_KEY_B,
-				GLFW.GLFW_KEY_RIGHT_BRACKET, GLFW.GLFW_KEY_U, BOTS_KEY, SAND_KEY};
+				GLFW.GLFW_KEY_RIGHT_BRACKET, GLFW.GLFW_KEY_U, BOTS_KEY, DEFENCE_KEY};
 			for (int k = 0; k < actions.length; k++) {
 				int key = keys[k];
 				boolean needsPixels = key != GLFW.GLFW_KEY_K; // recall also works in human form
@@ -4274,6 +4409,7 @@ public final class ParticleSwarm {
 		drawFlightTrail(matrices, cam);
 		drawMoves(matrices, cam);
 		drawCloud(matrices, cam, mc.getRenderTickCounter().getTickDelta(false));
+		drawDefence(mc, matrices, cam, mc.getRenderTickCounter().getTickDelta(false));
 		drawMoveViews(mc, matrices, cam, firstPerson);
 		if (firstPerson || !haveForm) return;
 		if (!solid()) {
