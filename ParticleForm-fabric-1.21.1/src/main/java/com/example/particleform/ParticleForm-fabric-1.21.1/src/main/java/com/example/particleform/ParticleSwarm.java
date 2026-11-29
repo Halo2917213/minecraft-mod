@@ -1970,19 +1970,12 @@ public final class ParticleSwarm {
 		}
 	}
 
-	/** The pixels you have left (left) and the survival flight bar (right), above the hotbar. */
+	/** The survival flight bar, above the hotbar. The pixels bar has been removed. */
 	private void drawEnergyBar(DrawContext context) {
 		MinecraftClient mc = MinecraftClient.getInstance();
 		if (mc.player == null || mc.options.hudHidden || !haveForm || form == Form.HUMAN) return;
 		int w = context.getScaledWindowWidth(), h = context.getScaledWindowHeight();
 		int x = w / 2 - 91, y = h - 62, len = 90;
-		float fill = have();
-		boolean low = fill < 0.25f && !freeEnergy(mc.player);
-		context.fill(x - 1, y - 1, x + len + 1, y + 6, 0xFF000000);
-		context.fill(x, y, x + len, y + 5, 0xFF1B2630);
-		context.fill(x, y, x + (int) (len * fill), y + 5, low ? 0xFFFF8A3D : 0xFF35D0FF);
-		String label = "Pixels " + (int) (fill * 100) + "%" + (shieldOn ? "  SHIELD" : squeezeOn ? "  SQUEEZE" : regenOn ? "  GROWING" : "");
-		context.drawText(mc.textRenderer, label, x, y - 10, 0xFFFFFFFF, true);
 		if (!freeEnergy(mc.player) && (flightLoss > 0f || mc.player.getAbilities().flying)) {
 			int x2 = w / 2 + 1;
 			context.fill(x2 - 1, y - 1, x2 + len + 1, y + 6, 0xFF000000);
