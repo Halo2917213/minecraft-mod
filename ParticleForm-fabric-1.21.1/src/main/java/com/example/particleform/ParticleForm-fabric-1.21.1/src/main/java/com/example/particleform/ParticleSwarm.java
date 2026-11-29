@@ -182,15 +182,7 @@ public final class ParticleSwarm {
 	private final java.util.List<Copy> copies = new java.util.ArrayList<>();
 	private boolean nWas;
 
-	// ---- pixel pets (L turns following on and off) and camouflage ----
-	private boolean petsFollow = true, lWas;
-	private int stillTicks;
-	private float camo;                  // 0 = your own colours, 1 = the colours of what is around you
-	private float camoR = 0.5f, camoG = 0.5f, camoB = 0.5f;
-	private int camoSample;
-	private final float[] camoTexR = new float[256], camoTexG = new float[256], camoTexB = new float[256];
-	private int camoTexN;                // pixels of the real texture you are copying (0 = just the average colour)
-	private final java.util.Map<BlockState, Template> camoCache = new java.util.HashMap<>();
+	private int stillTicks;              // how long you have stood still (used by the idle drift)
 	// ---- hit and death effects, fire and cold, drips, idle drift, glow, size and the pixel bridge ----
 	private final boolean[] glowing = new boolean[MAX];
 	private boolean dyingNow, burningNow, coldNow;
@@ -1341,143 +1333,6 @@ public final class ParticleSwarm {
 		Vec3d look = p.getRotationVec(1f);
 		Vec3d at = p.getPos().add(0, 0.9, 0).add(look.x * 1.3, 0, look.z * 1.3);
 		blast(mc, p, at, 1.6, (float) damage, 0.6);
-	}
-
-	// -------------------------------------------------------------- pixel pets
-
-	/** L: pets follow you and fight, or stay put. Your pixel copies walk after you and hit nearby monsters. */
-	private void updatePets(MinecraftClient mc, ClientPlayerEntity p) {
-		boolean down = mc.currentScreen == null && InputUtil.isKeyPressed(mc.getWindow().getHandle(), GLFW.GLFW_KEY_L);
-		boolean pressed = down && !lWas;
-		lWas = down;
-		if (pressed) {
-			petsFollow = !petsFollow;
-			p.sendMessage(Text.literal(petsFollow ? "Pixel pets follow you and fight" : "Pixel pets stay where they are"), true);
-		}
-		if (!petsFollow || copies.isEmpty()) return;
-		int index = 0;
-		for (Copy c : copies) {
-			index++;
-			if (c.n == 0) continue;
-			double sx = 0, sz0 = 0, minY = Double.MAX_VALUE;
-			for (int i = 0; i < c.n; i++) {
-				sx += c.x[i];
-				sz0 += c.z[i];
-				minY = Math.min(minY, c.y[i]);
-			}
-			double cx = sx / c.n, cz = sz0 / c.n;
-
-			// the nearest monster, if one is close; otherwise you
-			MobEntity foe = null;
-			double best = 100.0;
-			Box area = new Box(cx - 10, minY - 3, cz - 10, cx + 10, minY + 5, cz + 10);
-			for (MobEntity m : mc.world.getEntitiesByClass(MobEntity.class, area,
-					m -> m.isAlive() && m instanceof net.minecraft.entity.mob.Monster && !isPet(m, p))) {
-				double d = m.squaredDistanceTo(cx, minY, cz);
-				if (d < best) {
-					best = d;
-					foe = m;
-				}
-			}
-			double gx, gy, gz, stop, speed;
-			if (foe != null) {
-				gx = foe.getX(); gy = foe.getY(); gz = foe.getZ();
-				stop = 1.2; speed = 0.28;
-			} else {
-				double ang = index * 1.3;
-				gx = p.getX() + Math.cos(ang) * 2.0;
-				gy = p.getY();
-				gz = p.getZ() + Math.sin(ang) * 2.0;
-				stop = 0.6; speed = 0.22;
-			}
-			double dx = gx - cx, dz = gz - cz, dist = Math.hypot(dx, dz);
-			double moveX = 0, moveZ = 0;
-			if (foe == null && dist > 30.0) { // left far behind: catch up at once
-				moveX = dx;
-				moveZ = dz;
-			} else if (dist > stop) {
-				double step = Math.min(speed, dist - stop);
-				moveX = dx / dist * step;
-				moveZ = dz / dist * step;
-			}
-			double moveY = MathHelper.clamp((gy - minY) * 0.25, -0.35, 0.35);
-			if (moveX != 0 || moveZ != 0 || Math.abs(moveY) > 0.002) {
-				for (int i = 0; i < c.n; i++) {
-					c.x[i] += moveX;
-					c.y[i] += moveY;
-					c.z[i] += moveZ;
-				}
-			}
-			if (c.cooldown > 0) c.cooldown--;
-			if (foe != null && dist < 2.2 && c.cooldown <= 0) {
-				blast(mc, p, new Vec3d(cx, minY + 0.9, cz), 2.2, 3f, 0.5);
-				c.cooldown = 25;
-			}
-		}
-	}
-
-	// ------------------------------------------------------------ camouflage
-
-	/**
-	 * Picks the surface you blend into: the wall behind your back if there is one, otherwise the ground
-	 * under you. Your pixels copy that block's real texture (with biome colour), pixel for pixel.
-	 */
-	private void sampleCamo(MinecraftClient mc, ClientPlayerEntity p) {
-		double yaw = Math.toRadians(p.bodyYaw);
-		double bx = Math.sin(yaw), bz = -Math.cos(yaw); // straight behind your body
-		BlockPos behind = BlockPos.ofFloored(p.getX() + bx * 0.9, p.getY() + 0.9, p.getZ() + bz * 0.9);
-		BlockState st = mc.world.getBlockState(behind);
-		BlockPos use;
-		Direction face;
-		if (st.isOpaque()) {
-			use = behind;
-			face = Direction.getFacing(bx, 0, bz).getOpposite(); // the side of the wall that faces you
-		} else {
-			use = BlockPos.ofFloored(p.getX(), p.getY() - 0.2, p.getZ());
-			st = mc.world.getBlockState(use);
-			if (st.isAir()) {
-				use = use.down();
-				st = mc.world.getBlockState(use);
-			}
-			face = Direction.UP;
-		}
-		if (st.isAir()) return;
-
-		Template t = camoCache.get(st);
-		if (t == null) {
-			try {
-				t = BlockSampler.sample(mc, st, use);
-			} catch (Exception e) {
-				return;
-			}
-			if (camoCache.size() > 48) camoCache.clear();
-			camoCache.put(st, t);
-		}
-		int n = 0;
-		float sr = 0, sg = 0, sb = 0;
-		for (int i = 0; i < t.count && n < 256; i++) {
-			boolean onFace = switch (face) {
-				case UP -> t.y[i] > 7.5f;
-				case DOWN -> t.y[i] < -7.5f;
-				case NORTH -> t.z[i] < -7.5f;
-				case SOUTH -> t.z[i] > 7.5f;
-				case EAST -> t.x[i] > 7.5f;
-				default -> t.x[i] < -7.5f;
-			};
-			if (!onFace) continue;
-			camoTexR[n] = t.r[i];
-			camoTexG[n] = t.g[i];
-			camoTexB[n] = t.b[i];
-			sr += t.r[i];
-			sg += t.g[i];
-			sb += t.b[i];
-			n++;
-		}
-		if (n == 0) return;
-		camoTexN = n;
-		camoR = sr / n;
-		camoG = sg / n;
-		camoB = sb / n;
 	}
 
 	/** U: switch baby mode. It changes the mob you are right now, or the next one you copy with M. */
@@ -2918,7 +2773,6 @@ public final class ParticleSwarm {
 		updateFlight(mc, p);
 		updateTrails(mc, p);
 		updateMoves(mc, p);
-		updatePets(mc, p);
 		if (form == Form.HUMAN && (returning <= 0 || --returning <= 0)) {
 			eff = Form.HUMAN;
 			updateHitbox(mc, p, false);
@@ -3150,13 +3004,10 @@ public final class ParticleSwarm {
 			airTop = py;
 		}
 		wasGround = onGround;
-		// standing still, your pixels slowly take on the colours of the ground or wall behind you
+		// how long you have stood still
 		double moved = hasLast ? Math.abs(px - lastX) + Math.abs(py - lastY) + Math.abs(pz - lastZ) : 1.0;
 		if (moved < 0.01) stillTicks++;
 		else stillTicks = 0;
-		float camoWant = stillTicks > 30 && !p.getAbilities().flying && !shieldOn ? 1f : 0f;
-		camo += (camoWant - camo) * (camoWant > camo ? 0.03f : 0.25f);
-		if (camo > 0.01f && camoSample++ % 10 == 0) sampleCamo(mc, p);
 		lastX = px; lastY = py; lastZ = pz; hasLast = true;
 
 		// standing still for a while, your pixels float and shimmer gently
@@ -3223,18 +3074,6 @@ public final class ParticleSwarm {
 				cr = cr * 0.5f + 0.1f;
 				cg = cg * 0.5f + 0.4f;
 				cb = cb * 0.5f + 0.5f;
-			}
-			if (camo > 0.01f) {
-				float wantR = camoR, wantG = camoG, wantB = camoB;
-				if (camoTexN > 0) { // a pixel of the real texture, spread evenly over your body
-					int ti = (i * 37) % camoTexN;
-					wantR = camoTexR[ti];
-					wantG = camoTexG[ti];
-					wantB = camoTexB[ti];
-				}
-				cr += (wantR - cr) * camo;
-				cg += (wantG - cg) * camo;
-				cb += (wantB - cb) * camo;
 			}
 			glowing[i] = possessing && glowPixel(mimicR[i], mimicG[i], mimicB[i]);
 			if (burningNow && i % 3 != 0) { // embers
