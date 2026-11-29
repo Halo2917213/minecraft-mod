@@ -221,7 +221,7 @@ public final class ParticleSwarm {
 	private static final float MINE_PIXELS = 0.12f;      // pixels each mine holds (taken from your feet)
 	private static final float COPY_PIXELS = 0.10f;      // pixels each copy holds
 	private static final float ARM_SHARE = 0.25f;        // your arms are about a quarter of your pixels
-	private static final float SQUEEZE_DRAIN = 0.0004f;
+	private static final float SQUEEZE_HOLD = 0.12f;      // pixels away while you squeeze, back the moment you let go
 	private static final float SHIELD_SHARE = 0.6f;       // the wall is made of up to 60% of your pixels, and nothing else is spent
 	private static final float REGEN_SLOW = 0.0004f, REGEN_CHANNEL = 0.004f;
 	private static final int MAX_SUCK = 2500;
@@ -236,6 +236,8 @@ public final class ParticleSwarm {
 	private static final String[] MOVE_NAMES = {"Burst", "Spear", "Storm", "Mine", "Grab"};
 	/** Pixels that are gone until you get them back: from the whole body, from your feet, from your hands. 0 to 1 each. */
 	private float spentBody, spentFeet, spentArms;
+	/** Pixels away because a move is running right now. They are back the moment it stops. */
+	private float holdBody, holdArms;
 	/** Pixels flying back to you after K. They still count as gone until they arrive. */
 	private float pendingReturn;
 	private float heartLoss;                 // fewer hearts, fewer pixels
@@ -1588,20 +1590,7 @@ public final class ParticleSwarm {
 				if (used) moveCooldown[move] = 60;
 			}
 		}
-		if (used && !freeEnergy(p)) {
-			// the pixels really leave you: whole body for blasts, hands for spear and grab (a mine holds them in the ground)
-			switch (move) {
-				case 0 -> spentBody = Math.min(1f, spentBody + 0.20f);
-				case 1 -> {
-					spentArms = Math.min(1f, spentArms + 0.6f);
-					spentBody = Math.min(1f, spentBody + 0.04f);
-				}
-				case 2 -> spentBody = Math.min(1f, spentBody + 0.30f);
-				case 3 -> { }
-				default -> spentArms = Math.min(1f, spentArms + 0.4f);
-			}
-			regenDelay = 80;
-		}
+		// the pixels a move uses leave your body only while it is running (see holdBody / holdArms)
 	}
 
 	private static boolean freeEnergy(ClientPlayerEntity p) {
@@ -1610,7 +1599,7 @@ public final class ParticleSwarm {
 
 	/** Everything that is currently out of your body, as a share of all your pixels (can go over 1). */
 	private float outRaw() {
-		return flightLoss + spentBody + spentFeet + ARM_SHARE * spentArms + heartLoss + pendingReturn
+		return flightLoss + spentBody + spentFeet + ARM_SHARE * spentArms + holdBody + ARM_SHARE * holdArms + heartLoss + pendingReturn
 			+ copies.size() * COPY_PIXELS + mines.size() * MINE_PIXELS + anchorPositions.size() * (1f / BLOCK_STEPS)
 			+ (shieldOn ? shieldSlots / 20f : 0f);
 	}
@@ -1637,9 +1626,14 @@ public final class ParticleSwarm {
 		freeMode = freeEnergy(p);
 		if (freeMode) {
 			spentBody = spentFeet = spentArms = pendingReturn = heartLoss = 0f;
+			holdBody = holdArms = 0f;
 			lostRandom = lostFeet = lostArms = 0f;
 			return;
 		}
+		// a running move holds some of your pixels, and gives them all back the moment it ends
+		holdBody = (burstTicks > 0 ? 0.20f : 0f) + (stormTicks > 0 ? 0.30f : 0f) + (spearTicks > 0 ? 0.04f : 0f)
+			+ (squeezeOn ? SQUEEZE_HOLD : 0f);
+		holdArms = Math.min(1f, (spearTicks > 0 ? 0.6f : 0f) + (grabTicks > 0 ? 0.4f : 0f));
 		heartLoss = 1f - MathHelper.clamp(p.getHealth() / Math.max(1f, p.getMaxHealth()), 0.1f, 1f);
 		float rate = regenOn ? REGEN_CHANNEL : regenDelay <= 0 ? REGEN_SLOW : 0f;
 		if (regenDelay > 0) regenDelay--;
@@ -1648,9 +1642,9 @@ public final class ParticleSwarm {
 			spentFeet = Math.max(0f, spentFeet - rate);
 			spentArms = Math.max(0f, spentArms - rate * 2f);
 		}
-		lostRandom = MathHelper.clamp(flightLoss + spentBody + heartLoss + copies.size() * COPY_PIXELS, 0f, 1f);
+		lostRandom = MathHelper.clamp(flightLoss + spentBody + holdBody + heartLoss + copies.size() * COPY_PIXELS, 0f, 1f);
 		lostFeet = MathHelper.clamp(spentFeet + mines.size() * MINE_PIXELS, 0f, 1f);
-		lostArms = MathHelper.clamp(spentArms, 0f, 1f);
+		lostArms = MathHelper.clamp(spentArms + holdArms, 0f, 1f);
 	}
 
 	/** Adds one flying pixel. */
@@ -1814,7 +1808,6 @@ public final class ParticleSwarm {
 		}
 		if (squeezeOn) {
 			squeezeAge++;
-			if (!free && qRaw) spentBody = Math.min(1f, spentBody + SQUEEZE_DRAIN);
 			if (qRaw) regenDelay = 60;
 			squeezeDoors(mc, p, free);
 		} else {
@@ -1855,7 +1848,6 @@ public final class ParticleSwarm {
 		}
 		if (++squeezePass < 10) return; // push against the door for half a second
 		squeezePass = 0;
-		if (!free) spentBody = Math.min(1f, spentBody + 0.04f);
 		final java.util.UUID id = p.getUuid();
 		server.execute(() -> {
 			ServerPlayerEntity sp = server.getPlayerManager().getPlayer(id);
@@ -2047,7 +2039,6 @@ public final class ParticleSwarm {
 			}
 			blast(mc, p, mid, 3.5, 6f, 0.9);
 		}
-		if (!freeEnergy(p)) spentBody = Math.min(1f, spentBody + copies.size() * COPY_PIXELS); // used up in the blast
 		copies.clear();
 	}
 
@@ -2115,7 +2106,6 @@ public final class ParticleSwarm {
 				}
 			}
 			blast(mc, p, mine.pos.add(0, 0.5, 0), 2.5, 10f, 0.8);
-			if (!freeEnergy(p)) spentFeet = Math.min(1f, spentFeet + MINE_PIXELS); // the pixels in it are gone now
 			it.remove();
 		}
 	}
