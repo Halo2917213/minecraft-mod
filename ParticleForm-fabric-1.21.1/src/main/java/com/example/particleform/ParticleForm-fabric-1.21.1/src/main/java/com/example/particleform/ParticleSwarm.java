@@ -335,6 +335,9 @@ public final class ParticleSwarm {
 	private int healthTick;
 	private boolean wasGround = true;    // for the ground slam
 	private float airMin;                // fastest fall speed since you left the ground
+	private double airTop;               // highest point since you left the ground
+	/** The slam only happens after a drop this big: just over 3 blocks, where fall damage starts. */
+	private static final double SLAM_MIN_DROP = 3.0;
 
 	/** Set while you are a block or a mob: mobs near you give up on you and cannot hurt you. Null otherwise. */
 	public static volatile java.util.UUID calmPlayer;
@@ -1660,9 +1663,14 @@ public final class ParticleSwarm {
 		boolean onGround = p.isOnGround();
 		if (!onGround) {
 			airMin = Math.min(airMin, (float) fall);
+			if (wasGround) airTop = hasLast ? lastY : py;
+			airTop = Math.max(airTop, py);
+			// water, flying and gliding take the fall away, so they start the count again
+			if (p.isTouchingWater() || p.getAbilities().flying || p.isFallFlying()) airTop = py;
 		} else {
-			if (!wasGround && airMin < -0.5f && eff == Form.SWARM && !boat) slam(n, -airMin, py);
+			if (!wasGround && airTop - py > SLAM_MIN_DROP && eff == Form.SWARM && !boat) slam(n, -airMin, py);
 			airMin = 0f;
+			airTop = py;
 		}
 		wasGround = onGround;
 		lastX = px; lastY = py; lastZ = pz; hasLast = true;
