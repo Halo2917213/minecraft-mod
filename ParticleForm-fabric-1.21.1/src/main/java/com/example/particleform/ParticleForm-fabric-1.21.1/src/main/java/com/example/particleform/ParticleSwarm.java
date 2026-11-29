@@ -270,8 +270,10 @@ public final class ParticleSwarm {
 	private Vec3d cloudAt;                               // the middle of the cloud
 	private final double[][] cp = new double[BOTS_COUNT][3], cOld = new double[BOTS_COUNT][3], cv = new double[BOTS_COUNT][3];
 	private final float[][] cc = new float[BOTS_COUNT][3];
-	/** Pixels the defence burns every tick it is on: 0.001 is 2% a second. */
-	private static final float DEFENCE_DRAIN = 0.001f;
+	/** Pixels you lose each time the defence blocks a hit: 0.06 is 6%. Nothing drains while you are not being hit. */
+	private static final float DEFENCE_HIT_COST = 0.06f;
+	private static final int SAME_HIT_TICKS = 10; // one attacker is only charged once in this many ticks
+	private final java.util.HashMap<Integer, Integer> chargedAt = new java.util.HashMap<>();
 	private static final float GUARD_SHARE = 0.08f;      // pixels in each wall while it is out of your body
 	private static final int GUARD_BOTS = 130, MAX_GUARDS = 4, RING_BOTS = 28;
 	private static final int GUARD_STAY = 18, GUARD_BACK = 14; // ticks at the wall, then ticks flying home
@@ -280,7 +282,7 @@ public final class ParticleSwarm {
 	private final java.util.ArrayList<Guard> guards = new java.util.ArrayList<>();
 	/** Set while the defence can block (read by the damage hook on the world's side). */
 	private static volatile java.util.UUID guardPlayer;
-	/** Where blocked attacks came from: x, y, z. */
+	/** Blocked attacks: x, y, z it came from, then the attacker's id. */
 	private static final java.util.concurrent.ConcurrentLinkedQueue<double[]> guardHits = new java.util.concurrent.ConcurrentLinkedQueue<>();
 
 	/** One wall of nanobots. Positions are measured from your feet, so the wall moves with you. */
@@ -495,7 +497,7 @@ public final class ParticleSwarm {
 					Vec3d from = threat.getBoundingBox().getCenter();
 					// a shot is already on top of you, so look back along its path
 					if (threat instanceof ProjectileEntity) from = from.subtract(threat.getVelocity().multiply(3.0));
-					if (guardHits.size() < 20) guardHits.add(new double[] {from.x, from.y, from.z});
+					if (guardHits.size() < 20) guardHits.add(new double[] {from.x, from.y, from.z, threat.getId()});
 					return false;
 				}
 				return !(calm != null && entity.getUuid().equals(calm) && source.getAttacker() instanceof MobEntity);
@@ -2354,7 +2356,7 @@ public final class ParticleSwarm {
 		return guards.size() * GUARD_SHARE;
 	}
 
-	/** . turns the defence on or off. While on it drains your pixels and walls fly to wherever an attack comes from. */
+	/** . turns the defence on or off. Walls fly to wherever an attack comes from, and each blocked hit costs pixels. */
 	private void updateDefence(MinecraftClient mc, ClientPlayerEntity p) {
 		boolean down = keyDown(mc, DEFENCE_KEY);
 		boolean pressed = down && !defenceWas;
@@ -2375,21 +2377,17 @@ public final class ParticleSwarm {
 			} else {
 				defenceOn = true;
 				defenceAge = 0;
+				chargedAt.clear();
 				p.sendMessage(Text.literal("Nanobot defence on"), true);
 			}
 		}
 
 		if (defenceOn) {
 			defenceAge++;
-			if (!free) {
-				spentBody = Math.min(1f, spentBody + DEFENCE_DRAIN);
-				regenDelay = Math.max(regenDelay, 40);
-				// it stops when there is not enough left to build a wall
-				float left = have() + guardShare();
-				if (left < GUARD_SHARE) {
-					defenceOn = false;
-					p.sendMessage(Text.literal("Out of pixels - defence off"), true);
-				}
+			// it stops when there is not enough left to build a wall
+			if (!free && have() + guardShare() < GUARD_SHARE) {
+				defenceOn = false;
+				p.sendMessage(Text.literal("Out of pixels - defence off"), true);
 			}
 		}
 		boolean canBlock = defenceOn && pixels && mc.getServer() != null
@@ -2403,6 +2401,14 @@ public final class ParticleSwarm {
 			if (!defenceOn || !pixels) continue;
 			Guard wall = raiseGuard(p, new Vec3d(hit[0], hit[1], hit[2]));
 			if (wall == null) continue;
+			// being hit is what costs pixels (a mob touching you again and again only counts now and then)
+			Integer last = chargedAt.get((int) hit[3]);
+			boolean charge = !free && (last == null || defenceAge - last >= SAME_HIT_TICKS);
+			if (charge) {
+				chargedAt.put((int) hit[3], defenceAge);
+				spentBody = Math.min(1f, spentBody + DEFENCE_HIT_COST);
+				regenDelay = Math.max(regenDelay, 60);
+			}
 			// sparks where the attack strikes the wall
 			for (int k = 0; k < 18; k++) {
 				addDebris(feet.x + wall.dir.x * 1.35, feet.y + 1.1 + wall.dir.y, feet.z + wall.dir.z * 1.35, 0.55f, 0.95f, 1f, 0.35);
@@ -2411,7 +2417,8 @@ public final class ParticleSwarm {
 			double ahead = -Math.sin(yaw) * wall.dir.x + Math.cos(yaw) * wall.dir.z;
 			double right = -Math.cos(yaw) * wall.dir.x - Math.sin(yaw) * wall.dir.z;
 			String side = Math.abs(ahead) >= Math.abs(right) ? (ahead > 0 ? "in front" : "behind") : (right > 0 ? "on your right" : "on your left");
-			p.sendMessage(Text.literal("Nanobots blocked an attack " + side), true);
+			p.sendMessage(Text.literal("Nanobots blocked an attack " + side
+				+ (charge ? " (-" + Math.round(DEFENCE_HIT_COST * 100) + "% pixels)" : "")), true);
 		}
 
 		// arrows and fireballs on their way: send the wall out early so it is there to meet them
