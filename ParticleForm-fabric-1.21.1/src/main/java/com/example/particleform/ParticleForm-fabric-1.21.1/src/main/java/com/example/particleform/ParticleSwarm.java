@@ -18,6 +18,7 @@ import net.minecraft.item.Items;
 import net.minecraft.entity.projectile.PersistentProjectileEntity;
 import net.minecraft.entity.projectile.ProjectileEntity;
 import net.minecraft.client.gui.screen.Screen;
+import net.minecraft.state.property.Properties;
 import net.minecraft.entity.LivingEntity;
 import net.minecraft.entity.Entity;
 import net.minecraft.client.texture.SpriteContents;
@@ -221,11 +222,14 @@ public final class ParticleSwarm {
 	private static final float SHIELD_DRAIN = 0.35f, SQUEEZE_DRAIN = 0.25f, SHIELD_BLOCK_COST = 4f, ENERGY_REGEN = 0.6f;
 	/** The wheel holds the moves that hurt: burst, spear, storm, mine. */
 	private static final int[] WHEEL_MOVES = {0, 1, 2, 3};
+	/** The key you hold to open the move wheel. Change this one line to use another key, and WHEEL_KEY_NAME to match. */
+	private static final int WHEEL_KEY = GLFW.GLFW_KEY_P;
+	private static final String WHEEL_KEY_NAME = "P";
 	private static final String[] MOVE_NAMES = {"Burst", "Spear", "Storm", "Mine", "Grab"};
 	private float energy = ENERGY_MAX;
 	private int energyDelay;                 // ticks before energy starts coming back
 	private boolean shieldOn, squeezeOn, shieldWas, squeezeWas, wheelWas;
-	private int shieldAge, squeezeAge;
+	private int shieldAge, squeezeAge, squeezePass;
 	private final java.util.concurrent.ConcurrentLinkedQueue<double[]> shieldHits = new java.util.concurrent.ConcurrentLinkedQueue<>();
 	private final int[] moveCooldown = new int[MOVE_KEYS.length];
 	private int burstTicks, spearTicks, stormTicks, grabTicks;
@@ -1457,8 +1461,8 @@ public final class ParticleSwarm {
 			if (pressed && !p.isSpectator() && p.isAlive()) useMove(mc, p, k);
 		}
 
-		// hold H to open the wheel of damaging moves; let go over a move to use it
-		boolean wheelDown = mc.currentScreen == null && InputUtil.isKeyPressed(mc.getWindow().getHandle(), GLFW.GLFW_KEY_H);
+		// hold P to open the wheel of damaging moves; let go over a move to use it
+		boolean wheelDown = mc.currentScreen == null && InputUtil.isKeyPressed(mc.getWindow().getHandle(), WHEEL_KEY);
 		if (wheelDown && !wheelWas && p.isAlive() && !p.isSpectator()) {
 			if (form == Form.HUMAN || !haveForm || active <= 0) p.sendMessage(Text.literal("Turn into pixels first (G)"), true);
 			else mc.setScreen(new WheelScreen());
@@ -1614,6 +1618,9 @@ public final class ParticleSwarm {
 			squeezeAge++;
 			if (!free && qRaw) energy = Math.max(0f, energy - SQUEEZE_DRAIN);
 			if (qRaw) energyDelay = 25;
+			squeezeDoors(mc, p, free);
+		} else {
+			squeezePass = 0;
 		}
 
 		// arrows the shield stopped: spend energy and throw pixels
@@ -1625,6 +1632,42 @@ public final class ParticleSwarm {
 				addDebris(hit[0], hit[1], hit[2], r[i], g[i], b[i], 0.3);
 			}
 		}
+	}
+
+	/** Walk into a closed door or gate while squeezing and your pixels stream under it to the other side. */
+	private void squeezeDoors(MinecraftClient mc, ClientPlayerEntity p, boolean free) {
+		MinecraftServer server = mc.getServer();
+		if (server == null || !mc.options.forwardKey.isPressed() || mc.currentScreen != null) {
+			squeezePass = 0;
+			return;
+		}
+		double yaw = Math.toRadians(p.getYaw());
+		double fx = -Math.sin(yaw), fz = Math.cos(yaw);
+		double dx = 0, dz = 0;
+		if (Math.abs(fx) > Math.abs(fz)) dx = Math.signum(fx);
+		else dz = Math.signum(fz);
+		BlockPos door = BlockPos.ofFloored(p.getX() + dx * 0.9, p.getY() + 0.1, p.getZ() + dz * 0.9);
+		BlockState st = mc.world.getBlockState(door);
+		boolean closed = (st.isIn(BlockTags.DOORS) || st.isIn(BlockTags.FENCE_GATES))
+			&& st.contains(Properties.OPEN) && !st.get(Properties.OPEN);
+		final double destX = door.getX() + 0.5 + dx, destY = p.getY(), destZ = door.getZ() + 0.5 + dz;
+		boolean room = closed && p.getWorld().isSpaceEmpty(p, p.getBoundingBox().offset(destX - p.getX(), 0, destZ - p.getZ()));
+		if (!room || (!free && energy < 8f)) {
+			squeezePass = 0;
+			return;
+		}
+		if (++squeezePass < 10) return; // push against the door for half a second
+		squeezePass = 0;
+		if (!free) energy = Math.max(0f, energy - 8f);
+		final java.util.UUID id = p.getUuid();
+		server.execute(() -> {
+			ServerPlayerEntity sp = server.getPlayerManager().getPlayer(id);
+			if (sp == null) return;
+			sp.requestTeleport(destX, destY, destZ);
+			sp.fallDistance = 0f;
+		});
+		scatter(0.5f);
+		p.sendMessage(Text.literal("Squeezed through the door"), true);
 	}
 
 	/** Is there room for your whole standing body here? */
@@ -1671,7 +1714,7 @@ public final class ParticleSwarm {
 		});
 	}
 
-	/** The wheel: hold H, move the mouse towards a move, let go. */
+	/** The wheel: hold P, move the mouse towards a move, let go. */
 	private static final class WheelScreen extends Screen {
 		private int hover = -1;
 
@@ -1713,12 +1756,12 @@ public final class ParticleSwarm {
 				c.drawCenteredTextWithShadow(textRenderer, Text.literal(note), bx + 40, by + 20, colour);
 			}
 			c.fill(cx - 3, cy - 3, cx + 3, cy + 3, 0xFFFFFFFF);
-			c.drawCenteredTextWithShadow(textRenderer, Text.literal("Let go of H to use. Esc cancels."), cx, cy + 96, 0xFFCCCCCC);
+			c.drawCenteredTextWithShadow(textRenderer, Text.literal("Let go of " + WHEEL_KEY_NAME + " to use. Esc cancels."), cx, cy + 96, 0xFFCCCCCC);
 		}
 
 		@Override
 		public boolean keyReleased(int keyCode, int scanCode, int modifiers) {
-			if (keyCode == GLFW.GLFW_KEY_H) {
+			if (keyCode == WHEEL_KEY) {
 				int pick = hover;
 				MinecraftClient mc = MinecraftClient.getInstance();
 				mc.setScreen(null);
