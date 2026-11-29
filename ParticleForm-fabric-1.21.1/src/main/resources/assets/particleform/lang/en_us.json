@@ -1,5 +1,5 @@
 {
-  "key.particleform.toggle": "Toggle Particle Form",
-  "key.particleform.mode": "Cycle Particle Form Mode",
-  "category.particleform": "Particle Form"
+  "key.particleform.toggle": "Change Pixel Morph Form",
+  "key.particleform.mode": "Return to Human Form",
+  "category.particleform": "Pixel Morph"
 }
