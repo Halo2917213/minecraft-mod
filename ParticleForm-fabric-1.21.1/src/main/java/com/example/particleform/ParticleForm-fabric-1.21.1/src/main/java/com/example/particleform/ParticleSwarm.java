@@ -1457,6 +1457,7 @@ public final class ParticleSwarm {
 				if (cloneBlast) cloneBlast(mc, p);
 				if (pixels) {
 					burstTicks = BURST_TICKS;
+					p.swingHand(Hand.MAIN_HAND);
 					blast(mc, p, p.getPos().add(0, 0.9, 0), 4.0, 6f, 1.0);
 				}
 				p.sendMessage(Text.literal(clones > 0 ? "Clone blast!" : "Pixel burst!"), true);
@@ -1464,6 +1465,7 @@ public final class ParticleSwarm {
 			}
 			case 1 -> {
 				spear(mc, p);
+				p.swingHand(Hand.MAIN_HAND);
 				moveCooldown[move] = 25;
 			}
 			case 2 -> {
@@ -1643,8 +1645,8 @@ public final class ParticleSwarm {
 			return;
 		}
 		if (grabTicks > GRAB_TICKS - 8) return; // still reaching
-		if (target.squaredDistanceTo(p) < 5.0) {
-			grabTicks = 0;
+		if (target.squaredDistanceTo(p) < 5.0 || grabTicks <= 8) {
+			grabTicks = Math.min(grabTicks, 8); // the hand pulls back
 			return;
 		}
 		MinecraftServer server = mc.getServer();
@@ -1707,19 +1709,8 @@ public final class ParticleSwarm {
 		if (grabTicks > 0) {
 			Entity target = mc.world.getEntityById(grabId);
 			if (target != null) {
-				double reach = Math.min(1.0, (GRAB_TICKS - grabTicks) / 8.0);
-				Vec3d end = target.getPos().add(0, target.getHeight() * 0.5, 0);
-				line(n, 4, new Vec3d(px, py + 1.0, pz), end, reach, 0.12);
-				// and some pixels wrap around the mob once they arrive
-				if (reach >= 1.0) {
-					for (int i = 1; i < n; i += 8) {
-						double ang = i * 2.399963 + grabTicks * 0.4;
-						double rad = target.getWidth() * 0.65;
-						tx[i] = end.x + Math.cos(ang) * rad;
-						ty[i] = target.getY() + target.getHeight() * ((i * 0.618034) % 1.0);
-						tz[i] = end.z + Math.sin(ang) * rad;
-					}
-				}
+				HandPose hand = handPose(p, target, 1f, false);
+				line(n, 4, new Vec3d(px, py + 1.0, pz), hand.wrist, 1.0, 0.12);
 			}
 		}
 	}
@@ -1759,6 +1750,185 @@ public final class ParticleSwarm {
 			cube(buf, m, (float) (d[0] - cam.x), (float) (d[1] - cam.y), (float) (d[2] - cam.z), h,
 				(float) d[6] * light, (float) d[7] * light, (float) d[8] * light);
 		}
+		RenderSystem.setShader(GameRenderer::getPositionColorProgram);
+		RenderSystem.disableCull();
+		RenderSystem.disableBlend();
+		RenderSystem.enableDepthTest();
+		BufferRenderer.drawWithGlobalProgram(buf.end());
+		RenderSystem.enableCull();
+	}
+
+	// ------------------------------------------------- first-person moves and the big hand
+
+	/** Where the giant grabbing hand is, which way it points, how big it is and how closed it is. */
+	private static final class HandPose {
+		Vec3d start, wrist, ahead, side, up;
+		double unit, curl;
+	}
+
+	private HandPose handPose(ClientPlayerEntity p, Entity target, float delta, boolean firstPerson) {
+		HandPose hand = new HandPose();
+		double elapsed = GRAB_TICKS - grabTicks + delta;
+		// reaches out, stays, then pulls back during the last 8 ticks
+		double reach = MathHelper.clamp(Math.min(elapsed / 8.0, (grabTicks + 1.0 - delta) / 8.0), 0.0, 1.0);
+		reach = reach * reach * (3.0 - 2.0 * reach);
+		hand.curl = MathHelper.clamp((elapsed - 6.0) / 4.0, 0.0, 1.0);
+
+		Vec3d feet = p.getLerpedPos(delta);
+		Vec3d eye = p.getCameraPosVec(delta);
+		double yaw = Math.toRadians(p.getYaw(delta));
+		Vec3d right = new Vec3d(-Math.cos(yaw), 0, -Math.sin(yaw));
+		hand.start = firstPerson
+			? eye.add(p.getRotationVec(delta).multiply(0.5)).add(right.multiply(0.45)).add(0, -0.45, 0)
+			: feet.add(right.multiply(0.35)).add(0, 1.2, 0);
+
+		double size = MathHelper.clamp((double) Math.max(target.getWidth(), target.getHeight()), 0.8, 2.4);
+		hand.unit = size / 12.0 * (0.35 + 0.65 * reach);
+		Vec3d middle = target.getLerpedPos(delta).add(0, target.getHeight() * 0.5, 0);
+		Vec3d to = middle.subtract(hand.start);
+		hand.ahead = to.lengthSquared() < 0.01 ? p.getRotationVec(delta) : to.normalize();
+		Vec3d side = hand.ahead.crossProduct(new Vec3d(0, 1, 0));
+		hand.side = side.lengthSquared() < 0.001 ? right : side.normalize();
+		hand.up = hand.side.crossProduct(hand.ahead).normalize();
+		// the palm sits just above and in front of the mob, so the fingers close around it
+		Vec3d goal = middle.subtract(hand.ahead.multiply(size * 0.55)).add(hand.up.multiply(size * 0.35));
+		hand.wrist = hand.start.add(goal.subtract(hand.start).multiply(reach));
+		return hand;
+	}
+
+	/** One cube of the hand. u is sideways, v up, w forwards, measured in hand pixels. */
+	private void handCube(BufferBuilder buf, Matrix4f m, Vec3d cam, HandPose hand, double u, double v, double w,
+			java.util.List<Integer> skin, int seed) {
+		Vec3d at = hand.wrist.add(hand.side.multiply(u * hand.unit)).add(hand.up.multiply(v * hand.unit))
+			.add(hand.ahead.multiply(w * hand.unit));
+		int k = skin.get(Math.floorMod(seed * 31, skin.size()));
+		cube(buf, m, (float) (at.x - cam.x), (float) (at.y - cam.y), (float) (at.z - cam.z), (float) (hand.unit * 0.55),
+			wornR[k] * light, wornG[k] * light, wornB[k] * light);
+	}
+
+	private void drawBigHand(BufferBuilder buf, Matrix4f m, Vec3d cam, HandPose hand) {
+		java.util.List<Integer> skin = new java.util.ArrayList<>();
+		for (int i = 0; i < body.count; i++) if (body.part[i] == Template.R_ARM) skin.add(i);
+		if (skin.isEmpty()) return;
+		int seed = 0;
+		// palm
+		for (int u = -4; u <= 3; u++) {
+			for (int w = 0; w <= 5; w++) {
+				handCube(buf, m, cam, hand, u + 0.5, -0.5, w, skin, seed++);
+				handCube(buf, m, cam, hand, u + 0.5, 0.5, w, skin, seed++);
+			}
+		}
+		// four fingers that bend downwards as the hand closes
+		double[] length = {5.5, 7.0, 7.5, 6.0};
+		for (int f = 0; f < 4; f++) {
+			double v = 0, w = 5.5;
+			for (double d = 0; d <= length[f]; d += 0.7) {
+				double bend = 0.2 + hand.curl * 2.2 * d / length[f];
+				v -= Math.sin(bend) * 0.7;
+				w += Math.cos(bend) * 0.7;
+				for (int k = 0; k < 4; k++) {
+					handCube(buf, m, cam, hand, -3.3 + f * 2.2 + (k % 2 - 0.5) * 0.8, v + (k / 2 - 0.5) * 0.8, w, skin, seed++);
+				}
+			}
+		}
+		// thumb, on the inner side
+		double u = -4.0, v = 0, w = 1.5;
+		for (double d = 0; d <= 5.0; d += 0.7) {
+			double bend = hand.curl * 1.8 * d / 5.0;
+			u -= (0.45 - hand.curl * 0.35);
+			v -= Math.sin(bend) * 0.7;
+			w += Math.cos(bend) * 0.5;
+			for (int k = 0; k < 4; k++) {
+				handCube(buf, m, cam, hand, u + (k % 2 - 0.5) * 0.9, v + (k / 2 - 0.5) * 0.9, w, skin, seed++);
+			}
+		}
+		// the arm stretching back to you
+		Vec3d arm = hand.wrist.subtract(hand.start);
+		int steps = (int) Math.min(70, arm.length() / (hand.unit * 0.9));
+		for (int i = 0; i < steps; i++) {
+			Vec3d at = hand.start.add(arm.multiply((double) i / steps));
+			double thick = 0.45 + 0.55 * i / steps;
+			for (int k = 0; k < 4; k++) {
+				Vec3d c = at.add(hand.side.multiply((k % 2 - 0.5) * 2.0 * hand.unit * thick))
+					.add(hand.up.multiply((k / 2 - 0.5) * 1.2 * hand.unit * thick));
+				int sk = skin.get(Math.floorMod(seed++ * 31, skin.size()));
+				cube(buf, m, (float) (c.x - cam.x), (float) (c.y - cam.y), (float) (c.z - cam.z),
+					(float) (hand.unit * thick * 0.7), wornR[sk] * light, wornG[sk] * light, wornB[sk] * light);
+			}
+		}
+	}
+
+	/** One loose pixel in your own colours, for the first-person views. */
+	private void viewCube(BufferBuilder buf, Matrix4f m, Vec3d cam, double x0, double y0, double z0, float h, int k) {
+		int i = Math.floorMod(k * 37, active);
+		cube(buf, m, (float) (x0 - cam.x), (float) (y0 - cam.y), (float) (z0 - cam.z), h,
+			r[i] * light, g[i] * light, b[i] * light);
+	}
+
+	/** The big hand (both views), and what the burst, spear and storm look like through your own eyes. */
+	private void drawMoveViews(MinecraftClient mc, MatrixStack matrices, Vec3d cam, boolean firstPerson) {
+		ClientPlayerEntity p = mc.player;
+		if (p == null || body == null || active == 0 || form == Form.HUMAN) return;
+		boolean own = firstPerson && (burstTicks > 0 || spearTicks > 0 || stormTicks > 0);
+		Entity target = grabTicks > 0 ? mc.world.getEntityById(grabId) : null;
+		if (!own && target == null) return;
+
+		float delta = mc.getRenderTickCounter().getTickDelta(false);
+		Matrix4f m = matrices.peek().getPositionMatrix();
+		BufferBuilder buf = Tessellator.getInstance().begin(VertexFormat.DrawMode.QUADS, VertexFormats.POSITION_COLOR);
+		for (int k = 0; k < 4; k++) buf.vertex(m, 0f, 0f, 0f).color(0f, 0f, 0f, 1f);
+
+		if (target != null) drawBigHand(buf, m, cam, handPose(p, target, delta, firstPerson));
+
+		Vec3d feet = p.getLerpedPos(delta);
+		if (firstPerson && burstTicks > 0) {
+			// a shell of pixels rushing away from you
+			double t = MathHelper.clamp((BURST_TICKS - burstTicks + delta) / (double) BURST_TICKS, 0.0, 1.0);
+			double out = 1.0 - (1.0 - t) * (1.0 - t);
+			float h = (float) (0.05 * (1.0 - t));
+			for (int k = 0; k < 420; k++) {
+				double high = 1.0 - 2.0 * ((k + 0.5) / 420);
+				double flat = Math.sqrt(1.0 - high * high);
+				double ang = k * 2.399963;
+				double reach = 0.9 + out * 3.8 * (0.7 + 0.3 * ((k * 0.618034) % 1.0));
+				viewCube(buf, m, cam, feet.x + Math.cos(ang) * flat * reach, feet.y + 1.1 + high * reach * 0.6,
+					feet.z + Math.sin(ang) * flat * reach, h, k);
+			}
+		}
+
+		if (firstPerson && spearTicks > 0 && spearStart != null) {
+			// thrown from your hand, with a pointed tip
+			double t = MathHelper.clamp((SPEAR_TICKS - spearTicks + delta) / (double) SPEAR_TICKS, 0.0, 1.0);
+			double reach = t < 0.25 ? t / 0.25 : t < 0.6 ? 1.0 : (1.0 - t) / 0.4;
+			double yaw = Math.toRadians(p.getYaw(delta));
+			Vec3d from = p.getCameraPosVec(delta).add(p.getRotationVec(delta).multiply(0.6))
+				.add(-Math.cos(yaw) * 0.35, -0.3, -Math.sin(yaw) * 0.35);
+			Vec3d line = spearEnd.subtract(from);
+			double length = Math.max(0.1, line.length());
+			for (int k = 0; k < 360; k++) {
+				double along = ((k * 0.754877) % 1.0) * reach;
+				double fromTip = (reach - along) * length;
+				double wide = fromTip < 0.7 ? 0.22 * fromTip / 0.7 : 0.06;
+				double ang = k * 2.399963 + along * 14.0 - t * 12.0;
+				Vec3d at = from.add(line.multiply(along));
+				viewCube(buf, m, cam, at.x + Math.cos(ang) * wide, at.y + Math.sin(ang) * wide,
+					at.z + Math.cos(ang * 1.3) * wide, 0.028f, k);
+			}
+		}
+
+		if (firstPerson && stormTicks > 0) {
+			// the whirlwind spins around you, far enough out that you can still see
+			double time = STORM_TICKS - stormTicks + delta;
+			float fade = (float) MathHelper.clamp(Math.min(time / 8.0, stormTicks / 8.0), 0.0, 1.0);
+			for (int k = 0; k < 420; k++) {
+				double high = (k * 0.618034) % 1.0;
+				double ang = k * 2.399963 + time * 0.55 * (1.4 - high * 0.5);
+				double rad = 1.3 + high * 2.0 + ((k * 0.754877) % 1.0) * 0.5;
+				viewCube(buf, m, cam, feet.x + Math.cos(ang) * rad, feet.y + 0.1 + high * 3.0,
+					feet.z + Math.sin(ang) * rad, 0.04f * fade, k);
+			}
+		}
+
 		RenderSystem.setShader(GameRenderer::getPositionColorProgram);
 		RenderSystem.disableCull();
 		RenderSystem.disableBlend();
@@ -2478,6 +2648,7 @@ public final class ParticleSwarm {
 	public boolean drawHand(MatrixStack matrices, boolean right) {
 		MinecraftClient mc = MinecraftClient.getInstance();
 		if (body == null || mc.world == null || mc.player == null) return false;
+		if (grabTicks > 0 && right == (mc.player.getMainArm() == Arm.RIGHT)) return true; // draw nothing
 		int want = right ? Template.R_ARM : Template.L_ARM;
 		VertexConsumer buf = pixelBuffer(mc, mc.getBufferBuilders().getEntityVertexConsumers());
 		int lm = WorldRenderer.getLightmapCoordinates(mc.world, BlockPos.ofFloored(mc.player.getEyePos()));
@@ -2500,6 +2671,9 @@ public final class ParticleSwarm {
 	/** Draws a held weapon or tool as separate pixel cubes. False means: draw it the normal way. */
 	public boolean drawWeapon(LivingEntity entity, ItemStack stack, ModelTransformationMode mode, boolean leftHanded,
 			MatrixStack matrices, VertexConsumerProvider consumers, int lm) {
+		// the held item is hidden too while your hand is the giant one
+		if (grabTicks > 0 && mode.isFirstPerson() && entity == MinecraftClient.getInstance().player
+				&& leftHanded == (MinecraftClient.getInstance().player.getMainArm() == Arm.LEFT)) return true;
 		MinecraftClient mc = MinecraftClient.getInstance();
 		if (!hasForm() || entity != mc.player || !mode.isFirstPerson()) return false;
 		if (!isWeapon(stack)) return false;
@@ -2712,6 +2886,7 @@ public final class ParticleSwarm {
 		drawTrails(matrices, cam);
 		drawFlightTrail(matrices, cam);
 		drawMoves(matrices, cam);
+		drawMoveViews(mc, matrices, cam, firstPerson);
 		if (firstPerson || !haveForm) return;
 		if (!solid()) {
 			drawParticles(matrices, cam, mc.getRenderTickCounter().getTickDelta(false));
