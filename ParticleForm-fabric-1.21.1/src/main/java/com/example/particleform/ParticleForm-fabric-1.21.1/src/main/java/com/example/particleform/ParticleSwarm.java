@@ -30,6 +30,7 @@ import net.minecraft.client.render.VertexConsumer;
 import net.minecraft.client.render.OverlayTexture;
 import com.mojang.blaze3d.systems.RenderSystem;
 import net.minecraft.block.BlockState;
+import net.minecraft.util.math.Direction;
 import net.minecraft.block.Blocks;
 import net.minecraft.block.LeavesBlock;
 import net.minecraft.client.MinecraftClient;
@@ -186,6 +187,9 @@ public final class ParticleSwarm {
 	private float camo;                  // 0 = your own colours, 1 = the colours of what is around you
 	private float camoR = 0.5f, camoG = 0.5f, camoB = 0.5f;
 	private int camoSample;
+	private final float[] camoTexR = new float[256], camoTexG = new float[256], camoTexB = new float[256];
+	private int camoTexN;                // pixels of the real texture you are copying (0 = just the average colour)
+	private final java.util.Map<BlockState, Template> camoCache = new java.util.HashMap<>();
 	private boolean powerJumped;         // a jumping mob only gets its big jump once per jump
 
 	// ---- turning into a mob (M) ----
@@ -1403,20 +1407,66 @@ public final class ParticleSwarm {
 
 	// ------------------------------------------------------------ camouflage
 
-	/** Picks the colour of the wall behind you if there is one, otherwise the ground under you. */
+	/**
+	 * Picks the surface you blend into: the wall behind your back if there is one, otherwise the ground
+	 * under you. Your pixels copy that block's real texture (with biome colour), pixel for pixel.
+	 */
 	private void sampleCamo(MinecraftClient mc, ClientPlayerEntity p) {
-		double yaw = Math.toRadians(p.getYaw());
-		BlockPos behind = BlockPos.ofFloored(p.getX() + Math.sin(yaw) * 0.9, p.getY() + 0.9, p.getZ() - Math.cos(yaw) * 0.9);
-		BlockPos under = BlockPos.ofFloored(p.getX(), p.getY() - 0.2, p.getZ());
-		BlockPos use = under;
+		double yaw = Math.toRadians(p.bodyYaw);
+		double bx = Math.sin(yaw), bz = -Math.cos(yaw); // straight behind your body
+		BlockPos behind = BlockPos.ofFloored(p.getX() + bx * 0.9, p.getY() + 0.9, p.getZ() + bz * 0.9);
 		BlockState st = mc.world.getBlockState(behind);
-		if (st.isOpaque()) use = behind;
-		else st = mc.world.getBlockState(under);
-		int col = st.getMapColor(mc.world, use).color;
-		if (col == 0) return; // air: keep the last colour
-		camoR = ((col >> 16) & 255) / 255f;
-		camoG = ((col >> 8) & 255) / 255f;
-		camoB = (col & 255) / 255f;
+		BlockPos use;
+		Direction face;
+		if (st.isOpaque()) {
+			use = behind;
+			face = Direction.getFacing(bx, 0, bz).getOpposite(); // the side of the wall that faces you
+		} else {
+			use = BlockPos.ofFloored(p.getX(), p.getY() - 0.2, p.getZ());
+			st = mc.world.getBlockState(use);
+			if (st.isAir()) {
+				use = use.down();
+				st = mc.world.getBlockState(use);
+			}
+			face = Direction.UP;
+		}
+		if (st.isAir()) return;
+
+		Template t = camoCache.get(st);
+		if (t == null) {
+			try {
+				t = BlockSampler.sample(mc, st, use);
+			} catch (Exception e) {
+				return;
+			}
+			if (camoCache.size() > 48) camoCache.clear();
+			camoCache.put(st, t);
+		}
+		int n = 0;
+		float sr = 0, sg = 0, sb = 0;
+		for (int i = 0; i < t.count && n < 256; i++) {
+			boolean onFace = switch (face) {
+				case UP -> t.y[i] > 7.5f;
+				case DOWN -> t.y[i] < -7.5f;
+				case NORTH -> t.z[i] < -7.5f;
+				case SOUTH -> t.z[i] > 7.5f;
+				case EAST -> t.x[i] > 7.5f;
+				default -> t.x[i] < -7.5f;
+			};
+			if (!onFace) continue;
+			camoTexR[n] = t.r[i];
+			camoTexG[n] = t.g[i];
+			camoTexB[n] = t.b[i];
+			sr += t.r[i];
+			sg += t.g[i];
+			sb += t.b[i];
+			n++;
+		}
+		if (n == 0) return;
+		camoTexN = n;
+		camoR = sr / n;
+		camoG = sg / n;
+		camoB = sb / n;
 	}
 
 	/** U: switch baby mode. It changes the mob you are right now, or the next one you copy with M. */
@@ -3135,10 +3185,16 @@ public final class ParticleSwarm {
 				cb = cb * 0.5f + 0.5f;
 			}
 			if (camo > 0.01f) {
-				float shade = 0.82f + 0.3f * (float) ((i * 0.618034) % 1.0);
-				cr += (camoR * shade - cr) * camo;
-				cg += (camoG * shade - cg) * camo;
-				cb += (camoB * shade - cb) * camo;
+				float wantR = camoR, wantG = camoG, wantB = camoB;
+				if (camoTexN > 0) { // a pixel of the real texture, spread evenly over your body
+					int ti = (i * 37) % camoTexN;
+					wantR = camoTexR[ti];
+					wantG = camoTexG[ti];
+					wantB = camoTexB[ti];
+				}
+				cr += (wantR - cr) * camo;
+				cg += (wantG - cg) * camo;
+				cb += (wantB - cb) * camo;
 			}
 			r[i] += (cr - r[i]) * .22f;
 			g[i] += (cg - g[i]) * .22f;
