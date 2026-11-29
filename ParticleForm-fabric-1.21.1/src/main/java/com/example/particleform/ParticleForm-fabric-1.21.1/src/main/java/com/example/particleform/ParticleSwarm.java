@@ -216,6 +216,8 @@ public final class ParticleSwarm {
 	private int grabId = -1;
 	private Vec3d spearStart, spearEnd;
 	private net.minecraft.world.World movesWorld;
+	private float flyView;                  // 0 to 1: fades the first-person flying effect in and out
+	private double flyPhase, flyRate, flyMoving; // how far the rushing pixels have travelled, and how fast
 	private static final class Mine {
 		Vec3d pos;
 		int age;
@@ -1420,6 +1422,7 @@ public final class ParticleSwarm {
 			if (pressed && !p.isSpectator() && p.isAlive()) useMove(mc, p, k);
 		}
 
+		updateFlyView(p);
 		if (stormTicks > 0) updateStorm(mc, p);
 		if (grabTicks > 0) updateGrab(mc, p);
 		if (burstTicks > 0) burstTicks--;
@@ -1865,11 +1868,80 @@ public final class ParticleSwarm {
 			r[i] * light, g[i] * light, b[i] * light);
 	}
 
+	private void updateFlyView(ClientPlayerEntity p) {
+		boolean flying = form == Form.SWARM && p.getAbilities().flying && !p.isSpectator();
+		flyView = MathHelper.clamp(flyView + (flying ? 0.12f : -0.15f), 0f, 1f);
+		double dx = p.getX() - p.prevX, dy = p.getY() - p.prevY, dz = p.getZ() - p.prevZ;
+		double speed = Math.sqrt(dx * dx + dy * dy + dz * dz);
+		// eases between hovering (0) and full flight (1)
+		flyMoving += (MathHelper.clamp((speed - 0.05) / 0.4, 0.0, 1.0) - flyMoving) * 0.2;
+		flyRate = 0.1 + Math.min(speed, 1.5) * 0.9;
+		flyPhase += flyRate;
+	}
+
+	/** Flying through your own eyes. The middle of the screen is left clear so you can see where you go. */
+	private void drawFlyView(BufferBuilder buf, Matrix4f m, Vec3d cam, ClientPlayerEntity p, float delta) {
+		Vec3d eye = p.getCameraPosVec(delta);
+		Vec3d look = p.getRotationVec(delta);
+		double yaw = Math.toRadians(p.getYaw(delta));
+		Vec3d right = new Vec3d(-Math.cos(yaw), 0, -Math.sin(yaw));
+		Vec3d top = right.crossProduct(look).normalize();
+		double time = p.age + delta;
+		double phase = flyPhase + flyRate * delta;
+		// fewer pixels when flying has used most of them up
+		float amount = flyView * (1f - flightLoss * 0.7f);
+
+		Vec3d move = new Vec3d(p.getX() - p.prevX, p.getY() - p.prevY, p.getZ() - p.prevZ);
+		Vec3d dir = move.lengthSquared() > 0.001 ? move.normalize() : look;
+		Vec3d side = dir.crossProduct(new Vec3d(0, 1, 0));
+		side = side.lengthSquared() < 0.001 ? right : side.normalize();
+		Vec3d over = side.crossProduct(dir);
+
+		// streaks of pixels rushing past
+		int streaks = (int) (110 * amount * flyMoving);
+		for (int k = 0; k < streaks; k++) {
+			double along = 7.0 - ((phase + ((k * 0.754877) % 1.0) * 8.0) % 8.0);
+			double ang = k * 2.399963;
+			double rad = 1.0 + ((k * 0.618034) % 1.0) * 1.6;
+			Vec3d at = eye.add(side.multiply(Math.cos(ang) * rad)).add(over.multiply(Math.sin(ang) * rad));
+			for (int tail = 0; tail < 4; tail++) {
+				double a = along + tail * (0.08 + 0.18 * flyMoving);
+				viewCube(buf, m, cam, at.x + dir.x * a, at.y + dir.y * a, at.z + dir.z * a,
+					0.022f * (1f - tail * 0.2f), k);
+			}
+		}
+
+		// pixels peeling off your two hands, in the bottom corners of the screen
+		for (int hand = -1; hand <= 1; hand += 2) {
+			Vec3d base = eye.add(look.multiply(0.8)).add(right.multiply(hand * 0.62)).add(top.multiply(-0.42));
+			int count = (int) (45 * amount);
+			for (int k = 0; k < count; k++) {
+				double life = (time * (0.04 + 0.05 * flyMoving) + k * 0.618034) % 1.0; // 0 new, 1 gone
+				double ang = k * 2.399963 + time * 0.2 * hand;
+				double spread = 0.03 + life * 0.16;
+				Vec3d at = base.add(look.multiply(-life * 0.45 * flyMoving))
+					.add(right.multiply(hand * life * 0.22 + Math.cos(ang) * spread))
+					.add(top.multiply(Math.sin(ang) * spread - life * 0.1 * (1.0 - flyMoving)));
+				viewCube(buf, m, cam, at.x, at.y, at.z, (float) (0.016 * (1.0 - life)), k + hand * 500);
+			}
+		}
+
+		// hovering: a slow ring turns around you, seen when you look down or around
+		int ring = (int) (150 * amount * (1.0 - flyMoving));
+		Vec3d feet = p.getLerpedPos(delta);
+		for (int k = 0; k < ring; k++) {
+			double ang = k * 2.399963 + time * 0.12;
+			double rad = 0.8 + ((k * 0.618034) % 1.0) * 0.9;
+			double y0 = feet.y + 0.2 + Math.sin(ang * 2.0 + time * 0.1) * 0.12 + ((k * 0.754877) % 1.0) * 0.45;
+			viewCube(buf, m, cam, feet.x + Math.cos(ang) * rad, y0, feet.z + Math.sin(ang) * rad, 0.03f, k);
+		}
+	}
+
 	/** The big hand (both views), and what the burst, spear and storm look like through your own eyes. */
 	private void drawMoveViews(MinecraftClient mc, MatrixStack matrices, Vec3d cam, boolean firstPerson) {
 		ClientPlayerEntity p = mc.player;
 		if (p == null || body == null || active == 0 || form == Form.HUMAN) return;
-		boolean own = firstPerson && (burstTicks > 0 || spearTicks > 0 || stormTicks > 0);
+		boolean own = firstPerson && (burstTicks > 0 || spearTicks > 0 || stormTicks > 0 || flyView > 0.02f);
 		Entity target = grabTicks > 0 ? mc.world.getEntityById(grabId) : null;
 		if (!own && target == null) return;
 
@@ -1881,6 +1953,8 @@ public final class ParticleSwarm {
 		if (target != null) drawBigHand(buf, m, cam, handPose(p, target, delta, firstPerson));
 
 		Vec3d feet = p.getLerpedPos(delta);
+		if (firstPerson && flyView > 0.02f) drawFlyView(buf, m, cam, p, delta);
+
 		if (firstPerson && burstTicks > 0) {
 			// a shell of pixels rushing away from you
 			double t = MathHelper.clamp((BURST_TICKS - burstTicks + delta) / (double) BURST_TICKS, 0.0, 1.0);
