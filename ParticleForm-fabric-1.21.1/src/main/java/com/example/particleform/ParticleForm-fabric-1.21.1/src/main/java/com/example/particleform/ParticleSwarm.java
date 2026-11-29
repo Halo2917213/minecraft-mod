@@ -175,9 +175,18 @@ public final class ParticleSwarm {
 		double[] x, y, z;
 		float[] r, g, b, size;
 		int n;
+		int cooldown;   // ticks until this pet can hit again
 	}
 	private final java.util.List<Copy> copies = new java.util.ArrayList<>();
 	private boolean nWas;
+
+	// ---- pixel pets (L turns following on and off) and camouflage ----
+	private boolean petsFollow = true, lWas;
+	private int stillTicks;
+	private float camo;                  // 0 = your own colours, 1 = the colours of what is around you
+	private float camoR = 0.5f, camoG = 0.5f, camoB = 0.5f;
+	private int camoSample;
+	private boolean powerJumped;         // a jumping mob only gets its big jump once per jump
 
 	// ---- turning into a mob (M) ----
 	private boolean mimicActive;         // you look like a pixelated mob
@@ -561,7 +570,7 @@ public final class ParticleSwarm {
 	public void updateFlight(MinecraftClient mc, ClientPlayerEntity p) {
 		MinecraftServer server = mc.getServer();
 		if (server == null) return;
-		boolean want = form == Form.SWARM && !flightExhausted;
+		boolean want = (form == Form.SWARM && !flightExhausted) || mobFlies();
 		if (!want && !grantedFlight) return;
 		java.util.UUID id = p.getUuid();
 		server.execute(() -> {
@@ -1040,7 +1049,7 @@ public final class ParticleSwarm {
 		}
 		startMimic(mc, best);
 		String babyNote = mimicBaby ? " (baby)" : wantBaby ? " (no baby form, so a grown-up)" : "";
-		p.sendMessage(Text.literal("Turning into: ").append(best.getName()).append(Text.literal(babyNote + " (M turns back)")), true);
+		p.sendMessage(Text.literal("Turning into: ").append(best.getName()).append(Text.literal(babyNote + powerHint(best.getType()) + " (M turns back)")), true);
 	}
 
 	/** Reads the mob's own texture so your pixels get its colours, and remembers its size. */
@@ -1168,11 +1177,14 @@ public final class ParticleSwarm {
 			// a creeper fizzes and bursts into pixels, with no real explosion
 			scatter(2.2f);
 			mc.world.playSound(p, p.getX(), p.getY(), p.getZ(), SoundEvents.ENTITY_CREEPER_PRIMED, SoundCategory.HOSTILE, 1f, 1f);
+		} else if (mimicType == EntityType.ENDERMAN) {
+			enderTeleport(mc, p);
 		} else {
 			double yaw = Math.toRadians(p.getYaw());
 			Vec3d v = p.getVelocity();
 			p.setVelocity(v.x - Math.sin(yaw) * 0.5, Math.max(v.y, 0.1), v.z + Math.cos(yaw) * 0.5);
 			playMobSound(mc, p);
+			meleeStrike(mc, p);
 		}
 	}
 
@@ -1191,6 +1203,220 @@ public final class ParticleSwarm {
 				mob.playAmbientSound();
 			}
 		});
+	}
+
+	// ------------------------------------------------------------ mob powers
+
+	private static boolean isFlyer(EntityType<?> t) {
+		return t == EntityType.BAT || t == EntityType.PHANTOM || t == EntityType.ALLAY || t == EntityType.VEX
+			|| t == EntityType.PARROT || t == EntityType.BEE || t == EntityType.BLAZE || t == EntityType.GHAST;
+	}
+
+	private static boolean isJumper(EntityType<?> t) {
+		return t == EntityType.RABBIT || t == EntityType.FROG || t == EntityType.GOAT || t == EntityType.SLIME
+			|| t == EntityType.MAGMA_CUBE;
+	}
+
+	private static boolean isSwimmer(EntityType<?> t) {
+		return t == EntityType.DOLPHIN || t == EntityType.COD || t == EntityType.SALMON || t == EntityType.TROPICAL_FISH
+			|| t == EntityType.PUFFERFISH || t == EntityType.SQUID || t == EntityType.GLOW_SQUID || t == EntityType.GUARDIAN
+			|| t == EntityType.ELDER_GUARDIAN || t == EntityType.AXOLOTL || t == EntityType.TURTLE || t == EntityType.DROWNED;
+	}
+
+	/** True while you are a mob that flies. */
+	private boolean mobFlies() {
+		return mimicActive && mimicTicks <= 0 && mimicType != null && isFlyer(mimicType);
+	}
+
+	/** What you can do as this mob, shown when you turn into it. */
+	private static String powerHint(EntityType<?> t) {
+		if (t == EntityType.SPIDER || t == EntityType.CAVE_SPIDER) return ". Power: push into a wall to climb it";
+		if (t == EntityType.CHICKEN) return ". Power: hold jump in the air to glide";
+		if (t == EntityType.ENDERMAN) return ". Power: left click to teleport";
+		if (isFlyer(t)) return ". Power: double-tap jump to fly";
+		if (isJumper(t)) return ". Power: a big jump";
+		if (isSwimmer(t)) return ". Power: fast swimming";
+		if (t == EntityType.IRON_GOLEM) return ". Power: left click for a heavy smash";
+		return "";
+	}
+
+	/** Powers that work all the time while you are a mob. */
+	private void mobPower(MinecraftClient mc, ClientPlayerEntity p) {
+		if (!mimicActive || mimicTicks > 0 || mimicType == null) return;
+		EntityType<?> t = mimicType;
+		Vec3d v = p.getVelocity();
+		if (p.isOnGround()) powerJumped = false;
+
+		if (t == EntityType.SPIDER || t == EntityType.CAVE_SPIDER) {
+			// climb: push into a wall to go up, crouch to hold on
+			if (p.horizontalCollision && (p.input.movementForward != 0 || p.input.movementSideways != 0)) {
+				p.setVelocity(v.x, p.isSneaking() ? 0.0 : 0.2, v.z);
+				p.fallDistance = 0f;
+				noFall(mc, p);
+			}
+		} else if (t == EntityType.CHICKEN) {
+			// glide: hold jump while falling
+			if (!p.isOnGround() && v.y < -0.1 && p.input.jumping && !p.getAbilities().flying) {
+				p.setVelocity(v.x * 1.03, -0.08, v.z * 1.03);
+				p.fallDistance = 0f;
+				noFall(mc, p);
+			}
+		} else if (isJumper(t)) {
+			// a big jump, once per jump
+			if (!powerJumped && !p.isOnGround() && p.input.jumping && v.y > 0.30 && v.y < 0.345) {
+				p.setVelocity(v.x, 0.75, v.z);
+				powerJumped = true;
+			}
+		} else if (isSwimmer(t) && p.isTouchingWater() && p.input.movementForward > 0) {
+			Vec3d look = p.getRotationVec(1f);
+			if (v.length() < 0.8) p.setVelocity(v.add(look.multiply(0.05)));
+		}
+	}
+
+	/** Stops fall damage on the world's side for a moment (single player). */
+	private void noFall(MinecraftClient mc, ClientPlayerEntity p) {
+		MinecraftServer server = mc.getServer();
+		if (server == null) return;
+		final java.util.UUID id = p.getUuid();
+		server.execute(() -> {
+			ServerPlayerEntity sp = server.getPlayerManager().getPlayer(id);
+			if (sp != null) sp.fallDistance = 0f;
+		});
+	}
+
+	/** Enderman: left click teleports you up to 12 blocks where you look, stopping before a wall. */
+	private void enderTeleport(MinecraftClient mc, ClientPlayerEntity p) {
+		MinecraftServer server = mc.getServer();
+		if (server == null) return;
+		Vec3d look = p.getRotationVec(1f).normalize();
+		double bx = p.getX(), by = p.getY(), bz = p.getZ();
+		double ux = bx, uy = by, uz = bz;
+		for (int k = 1; k <= 24; k++) {
+			double d = k * 0.5;
+			double nx = bx + look.x * d, ny = by + look.y * d, nz = bz + look.z * d;
+			if (!p.getWorld().isSpaceEmpty(p, p.getBoundingBox().offset(nx - bx, ny - by, nz - bz))) break;
+			ux = nx; uy = ny; uz = nz;
+		}
+		if (ux == bx && uy == by && uz == bz) return;
+		final double fx = ux, fy = uy, fz = uz;
+		final java.util.UUID id = p.getUuid();
+		scatter(1.4f);
+		mc.world.playSound(p, bx, by, bz, SoundEvents.ENTITY_ENDERMAN_TELEPORT, SoundCategory.HOSTILE, 1f, 1f);
+		server.execute(() -> {
+			ServerPlayerEntity sp = server.getPlayerManager().getPlayer(id);
+			if (sp == null) return;
+			sp.requestTeleport(fx, fy, fz);
+			sp.fallDistance = 0f;
+		});
+	}
+
+	/** Left click as a fighting mob (a monster or an iron golem) hurts whatever is right in front of you. */
+	private void meleeStrike(MinecraftClient mc, ClientPlayerEntity p) {
+		boolean fighter = mimicEntity instanceof net.minecraft.entity.mob.Monster || mimicType == EntityType.IRON_GOLEM;
+		if (!fighter) return;
+		double damage = 3.0;
+		if (mimicEntity instanceof LivingEntity le) {
+			try {
+				damage = le.getAttributeValue(EntityAttributes.GENERIC_ATTACK_DAMAGE);
+			} catch (Exception ignore) {
+				// this mob has no attack damage of its own
+			}
+		}
+		damage = Math.max(2.0, Math.min(10.0, damage));
+		Vec3d look = p.getRotationVec(1f);
+		Vec3d at = p.getPos().add(0, 0.9, 0).add(look.x * 1.3, 0, look.z * 1.3);
+		blast(mc, p, at, 1.6, (float) damage, 0.6);
+	}
+
+	// -------------------------------------------------------------- pixel pets
+
+	/** L: pets follow you and fight, or stay put. Your pixel copies walk after you and hit nearby monsters. */
+	private void updatePets(MinecraftClient mc, ClientPlayerEntity p) {
+		boolean down = mc.currentScreen == null && InputUtil.isKeyPressed(mc.getWindow().getHandle(), GLFW.GLFW_KEY_L);
+		boolean pressed = down && !lWas;
+		lWas = down;
+		if (pressed) {
+			petsFollow = !petsFollow;
+			p.sendMessage(Text.literal(petsFollow ? "Pixel pets follow you and fight" : "Pixel pets stay where they are"), true);
+		}
+		if (!petsFollow || copies.isEmpty()) return;
+		int index = 0;
+		for (Copy c : copies) {
+			index++;
+			if (c.n == 0) continue;
+			double sx = 0, sz0 = 0, minY = Double.MAX_VALUE;
+			for (int i = 0; i < c.n; i++) {
+				sx += c.x[i];
+				sz0 += c.z[i];
+				minY = Math.min(minY, c.y[i]);
+			}
+			double cx = sx / c.n, cz = sz0 / c.n;
+
+			// the nearest monster, if one is close; otherwise you
+			MobEntity foe = null;
+			double best = 100.0;
+			Box area = new Box(cx - 10, minY - 3, cz - 10, cx + 10, minY + 5, cz + 10);
+			for (MobEntity m : mc.world.getEntitiesByClass(MobEntity.class, area,
+					m -> m.isAlive() && m instanceof net.minecraft.entity.mob.Monster && !isPet(m, p))) {
+				double d = m.squaredDistanceTo(cx, minY, cz);
+				if (d < best) {
+					best = d;
+					foe = m;
+				}
+			}
+			double gx, gy, gz, stop, speed;
+			if (foe != null) {
+				gx = foe.getX(); gy = foe.getY(); gz = foe.getZ();
+				stop = 1.2; speed = 0.28;
+			} else {
+				double ang = index * 1.3;
+				gx = p.getX() + Math.cos(ang) * 2.0;
+				gy = p.getY();
+				gz = p.getZ() + Math.sin(ang) * 2.0;
+				stop = 0.6; speed = 0.22;
+			}
+			double dx = gx - cx, dz = gz - cz, dist = Math.hypot(dx, dz);
+			double moveX = 0, moveZ = 0;
+			if (foe == null && dist > 30.0) { // left far behind: catch up at once
+				moveX = dx;
+				moveZ = dz;
+			} else if (dist > stop) {
+				double step = Math.min(speed, dist - stop);
+				moveX = dx / dist * step;
+				moveZ = dz / dist * step;
+			}
+			double moveY = MathHelper.clamp((gy - minY) * 0.25, -0.35, 0.35);
+			if (moveX != 0 || moveZ != 0 || Math.abs(moveY) > 0.002) {
+				for (int i = 0; i < c.n; i++) {
+					c.x[i] += moveX;
+					c.y[i] += moveY;
+					c.z[i] += moveZ;
+				}
+			}
+			if (c.cooldown > 0) c.cooldown--;
+			if (foe != null && dist < 2.2 && c.cooldown <= 0) {
+				blast(mc, p, new Vec3d(cx, minY + 0.9, cz), 2.2, 3f, 0.5);
+				c.cooldown = 25;
+			}
+		}
+	}
+
+	// ------------------------------------------------------------ camouflage
+
+	/** Picks the colour of the wall behind you if there is one, otherwise the ground under you. */
+	private void sampleCamo(MinecraftClient mc, ClientPlayerEntity p) {
+		double yaw = Math.toRadians(p.getYaw());
+		BlockPos behind = BlockPos.ofFloored(p.getX() + Math.sin(yaw) * 0.9, p.getY() + 0.9, p.getZ() - Math.cos(yaw) * 0.9);
+		BlockPos under = BlockPos.ofFloored(p.getX(), p.getY() - 0.2, p.getZ());
+		BlockPos use = under;
+		BlockState st = mc.world.getBlockState(behind);
+		if (st.isOpaque()) use = behind;
+		else st = mc.world.getBlockState(under);
+		int col = st.getMapColor(mc.world, use).color;
+		if (col == 0) return; // air: keep the last colour
+		camoR = ((col >> 16) & 255) / 255f;
+		camoG = ((col >> 8) & 255) / 255f;
+		camoB = (col & 255) / 255f;
 	}
 
 	/** U: switch baby mode. It changes the mob you are right now, or the next one you copy with M. */
@@ -2631,6 +2857,7 @@ public final class ParticleSwarm {
 		updateFlight(mc, p);
 		updateTrails(mc, p);
 		updateMoves(mc, p);
+		updatePets(mc, p);
 		if (form == Form.HUMAN && (returning <= 0 || --returning <= 0)) {
 			eff = Form.HUMAN;
 			updateHitbox(mc, p, false);
@@ -2676,6 +2903,7 @@ public final class ParticleSwarm {
 		possessKey(mc, p);
 		babyKey(mc, p);
 		mobActionKey(mc, p);
+		mobPower(mc, p);
 		calmMobs(mc, p);
 		boolean possessing = mimicActive;
 		boolean disguised = eff == Form.DISGUISE && block != null && disguise != null;
@@ -2856,6 +3084,13 @@ public final class ParticleSwarm {
 			airTop = py;
 		}
 		wasGround = onGround;
+		// standing still, your pixels slowly take on the colours of the ground or wall behind you
+		double moved = hasLast ? Math.abs(px - lastX) + Math.abs(py - lastY) + Math.abs(pz - lastZ) : 1.0;
+		if (moved < 0.01) stillTicks++;
+		else stillTicks = 0;
+		float camoWant = stillTicks > 30 && !p.getAbilities().flying && !shieldOn ? 1f : 0f;
+		camo += (camoWant - camo) * (camoWant > camo ? 0.03f : 0.25f);
+		if (camo > 0.01f && camoSample++ % 10 == 0) sampleCamo(mc, p);
 		lastX = px; lastY = py; lastZ = pz; hasLast = true;
 
 		if (slamTimer > 0) slamTimer--;
@@ -2898,6 +3133,12 @@ public final class ParticleSwarm {
 				cr = cr * 0.5f + 0.1f;
 				cg = cg * 0.5f + 0.4f;
 				cb = cb * 0.5f + 0.5f;
+			}
+			if (camo > 0.01f) {
+				float shade = 0.82f + 0.3f * (float) ((i * 0.618034) % 1.0);
+				cr += (camoR * shade - cr) * camo;
+				cg += (camoG * shade - cg) * camo;
+				cb += (camoB * shade - cb) * camo;
 			}
 			r[i] += (cr - r[i]) * .22f;
 			g[i] += (cg - g[i]) * .22f;
