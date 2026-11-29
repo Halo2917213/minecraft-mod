@@ -215,19 +215,37 @@ public final class ParticleSwarm {
 		GLFW.GLFW_KEY_R, GLFW.GLFW_KEY_X, GLFW.GLFW_KEY_Z, GLFW.GLFW_KEY_C, GLFW.GLFW_KEY_Y};
 	private final boolean[] moveWas = new boolean[MOVE_KEYS.length];
 
-	// ---- pixel energy, the shield (hold I), squeeze (hold O) and the move wheel (hold H) ----
-	private static final float ENERGY_MAX = 100f;
-	/** Energy each move costs, in the order of MOVE_KEYS: burst, spear, storm, mine, grab. */
-	private static final float[] MOVE_COST = {25f, 20f, 40f, 20f, 15f};
-	private static final float SHIELD_DRAIN = 0.35f, SQUEEZE_DRAIN = 0.25f, SHIELD_BLOCK_COST = 4f, ENERGY_REGEN = 0.6f;
+	// ---- real pixels: moves use up your own pixels. Shield (hold I), squeeze (hold O), wheel (hold P), regrow (hold [) ----
+	/** Share of ALL your pixels a move needs to have free, in the order of MOVE_KEYS: burst, spear, storm, mine, grab. */
+	private static final float[] MOVE_NEED = {0.20f, 0.19f, 0.30f, 0.12f, 0.10f};
+	private static final float MINE_PIXELS = 0.12f;      // pixels each mine holds (taken from your feet)
+	private static final float COPY_PIXELS = 0.10f;      // pixels each copy holds
+	private static final float ARM_SHARE = 0.25f;        // your arms are about a quarter of your pixels
+	private static final float SHIELD_DRAIN = 0.0007f, SQUEEZE_DRAIN = 0.0004f, SHIELD_BLOCK_COST = 0.02f;
+	private static final float REGEN_SLOW = 0.0004f, REGEN_CHANNEL = 0.004f;
+	private static final int MAX_SUCK = 2500;
+	/** Hold this to pull your lost pixels back in. Change this line (and the name) to use another key. */
+	private static final int REGEN_KEY = GLFW.GLFW_KEY_LEFT_BRACKET;
+	private static final String REGEN_KEY_NAME = "[";
 	/** The wheel holds the moves that hurt: burst, spear, storm, mine. */
 	private static final int[] WHEEL_MOVES = {0, 1, 2, 3};
 	/** The key you hold to open the move wheel. Change this one line to use another key, and WHEEL_KEY_NAME to match. */
 	private static final int WHEEL_KEY = GLFW.GLFW_KEY_P;
 	private static final String WHEEL_KEY_NAME = "P";
 	private static final String[] MOVE_NAMES = {"Burst", "Spear", "Storm", "Mine", "Grab"};
-	private float energy = ENERGY_MAX;
-	private int energyDelay;                 // ticks before energy starts coming back
+	/** Pixels that are gone until you get them back: from the whole body, from your feet, from your hands. 0 to 1 each. */
+	private float spentBody, spentFeet, spentArms;
+	/** Pixels flying back to you after K. They still count as gone until they arrive. */
+	private float pendingReturn;
+	private float heartLoss;                 // fewer hearts, fewer pixels
+	private float lostRandom, lostFeet, lostArms; // what the drawing hides
+	private int regenDelay;                  // ticks before pixels start to grow back by themselves
+	private boolean regenOn, regenWas, freeMode;
+	/** Pixels flying to you. Each entry: x, y, z, speed x, y, z, red, green, blue, age, pixels it gives back, kind (0 stolen, 1 returning, 2 just for show). */
+	private final java.util.ArrayDeque<double[]> suck = new java.util.ArrayDeque<>();
+	/** Mobs that died near you, filled by the world's side: x, y, z, width, height, pixels to steal. */
+	private static final java.util.concurrent.ConcurrentLinkedQueue<double[]> deaths = new java.util.concurrent.ConcurrentLinkedQueue<>();
+	public static volatile java.util.UUID stealPlayer;
 	private boolean shieldOn, squeezeOn, shieldWas, squeezeWas, wheelWas;
 	private int shieldAge, squeezeAge, squeezePass;
 	private final java.util.concurrent.ConcurrentLinkedQueue<double[]> shieldHits = new java.util.concurrent.ConcurrentLinkedQueue<>();
@@ -407,6 +425,16 @@ public final class ParticleSwarm {
 				}
 				return !(calm != null && entity.getUuid().equals(calm) && source.getAttacker() instanceof MobEntity);
 			});
+			// steal pixels from mobs that die near you
+			ServerLivingEntityEvents.AFTER_DEATH.register((entity, source) -> {
+				java.util.UUID who = stealPlayer;
+				if (who == null || !(entity instanceof MobEntity mob)) return;
+				if (mob instanceof TameableEntity pet && pet.isTamed()) return;
+				PlayerEntity near = mob.getWorld().getPlayerByUuid(who);
+				if (near == null || near.squaredDistanceTo(mob) > 18.0 * 18.0) return;
+				deaths.add(new double[] {mob.getX(), mob.getY(), mob.getZ(), mob.getWidth(), mob.getHeight(),
+					Math.min(0.25, 0.03 + mob.getMaxHealth() * 0.006)});
+			});
 		}
 		HudRenderCallback.EVENT.register((context, tickCounter) -> {
 			drawBlockBorder(context);
@@ -424,7 +452,8 @@ public final class ParticleSwarm {
 	public boolean busy() {
 		return form != Form.HUMAN || haveForm || !anchorPositions.isEmpty() || !copies.isEmpty() || !trail.isEmpty()
 			|| flightLoss > 0f || !flightTrail.isEmpty()
-			|| !mines.isEmpty() || !debris.isEmpty();
+			|| !mines.isEmpty() || !debris.isEmpty() || !suck.isEmpty()
+			|| spentBody > 0f || spentFeet > 0f || spentArms > 0f || pendingReturn > 0f;
 	}
 
 	public void reset() {
@@ -442,6 +471,9 @@ public final class ParticleSwarm {
 		trail.clear();
 		mines.clear();
 		debris.clear();
+		suck.clear();
+		spentBody = spentFeet = spentArms = pendingReturn = 0f;
+		stealPlayer = null;
 		stopMoves();
 		MinecraftClient mc = MinecraftClient.getInstance();
 		if (blockHitbox && mc.player != null) updateHitbox(mc, mc.player, false);
@@ -776,12 +808,13 @@ public final class ParticleSwarm {
 
 		if (kPressed) {
 			boolean hadCopies = !copies.isEmpty();
+			absorbAll(p);
 			copies.clear();
 			releasePossession();
 			if (anchorPositions.isEmpty()) {
-				p.sendMessage(Text.literal(hadCopies ? "Pixel copies removed" : "Nothing to recall"), true);
+				p.sendMessage(Text.literal(hadCopies || !suck.isEmpty() ? "Pixels flowing back to you" : "Nothing to recall"), true);
 			} else {
-				recallAll(p, hadCopies ? "All blocks recalled and copies removed" : "All blocks recalled");
+				recallAll(p, hadCopies ? "All blocks and copies flowing back to you" : "All blocks recalled");
 			}
 			return;
 		}
@@ -794,6 +827,11 @@ public final class ParticleSwarm {
 		BlockPos here = cell != null ? cell : BlockPos.ofFloored(p.getX(), p.getY() + 0.5, p.getZ());
 		if (anchorPositions.contains(here)) {
 			p.sendMessage(Text.literal("There is already a block here - move first"), true);
+			return;
+		}
+		int maxBlocks = Math.max(1, Math.round((BLOCK_STEPS - 1) * (1f - heartLoss)));
+		if (!freeEnergy(p) && anchorPositions.size() >= maxBlocks) {
+			p.sendMessage(Text.literal("Too few hearts for another block (you can have " + maxBlocks + ")"), true);
 			return;
 		}
 		if (anchorPositions.size() + 1 >= BLOCK_STEPS) {
@@ -943,6 +981,10 @@ public final class ParticleSwarm {
 			p.sendMessage(Text.literal("Turn into pixels first (G), then press N"), true);
 			return;
 		}
+		if (!freeEnergy(p) && have() < COPY_PIXELS) {
+			p.sendMessage(Text.literal("Not enough pixels for a copy (needs " + (int) (COPY_PIXELS * 100) + "%)"), true);
+			return;
+		}
 		int count = 0;
 		for (int i = 0; i < active; i++) if (!isAway(i) && !isLost(i) && sz[i] >= 0.02f) count++;
 		Copy c = new Copy();
@@ -958,8 +1000,9 @@ public final class ParticleSwarm {
 			j++;
 		}
 		copies.add(c);
-		if (copies.size() > MAX_COPIES) copies.remove(0);
-		p.sendMessage(Text.literal("Pixel copy made (" + copies.size() + "/" + MAX_COPIES + ") - K removes all"), true);
+		int maxCopies = Math.max(1, Math.round(MAX_COPIES * (1f - heartLoss)));
+		while (copies.size() > maxCopies) copies.remove(0);
+		p.sendMessage(Text.literal("Pixel copy made (" + copies.size() + "/" + maxCopies + ") - K takes the pixels back"), true);
 	}
 
 	/** M: while melted into a puddle (Block form, hold Shift), wrap the nearest mob and become a pixelated copy of it. M again turns you back. */
@@ -1449,6 +1492,8 @@ public final class ParticleSwarm {
 			movesWorld = mc.world;
 			mines.clear();
 			debris.clear();
+			suck.clear();
+			pendingReturn = 0f;
 			stopMoves();
 		}
 		if (form == Form.HUMAN || p.isSpectator() || !p.isAlive()) stopMoves();
@@ -1469,14 +1514,16 @@ public final class ParticleSwarm {
 		}
 		wheelWas = wheelDown;
 
-		updateEnergy(mc, p);
+		updatePixels(mc, p);
 		updateShieldSqueeze(mc, p);
+		updateSteal(mc, p);
 		updateFlyView(p);
 		if (stormTicks > 0) updateStorm(mc, p);
 		if (grabTicks > 0) updateGrab(mc, p);
 		if (burstTicks > 0) burstTicks--;
 		if (spearTicks > 0) spearTicks--;
 		updateMines(mc, p);
+		updateSuck(mc, p);
 
 		java.util.Iterator<double[]> it = debris.iterator();
 		while (it.hasNext()) {
@@ -1503,8 +1550,8 @@ public final class ParticleSwarm {
 			p.sendMessage(Text.literal("Pixel moves work in single player only"), true);
 			return;
 		}
-		if (!freeEnergy(p) && energy < MOVE_COST[move]) {
-			p.sendMessage(Text.literal("Not enough pixel energy for " + MOVE_NAMES[move]), true);
+		if (!freeEnergy(p) && have() < MOVE_NEED[move]) {
+			p.sendMessage(Text.literal("Not enough pixels for " + MOVE_NAMES[move] + " (needs " + (int) (MOVE_NEED[move] * 100) + "%)"), true);
 			return;
 		}
 		boolean used = true;
@@ -1540,8 +1587,18 @@ public final class ParticleSwarm {
 			}
 		}
 		if (used && !freeEnergy(p)) {
-			energy = Math.max(0f, energy - MOVE_COST[move]);
-			energyDelay = 30;
+			// the pixels really leave you: whole body for blasts, hands for spear and grab (a mine holds them in the ground)
+			switch (move) {
+				case 0 -> spentBody = Math.min(1f, spentBody + 0.20f);
+				case 1 -> {
+					spentArms = Math.min(1f, spentArms + 0.6f);
+					spentBody = Math.min(1f, spentBody + 0.04f);
+				}
+				case 2 -> spentBody = Math.min(1f, spentBody + 0.30f);
+				case 3 -> { }
+				default -> spentArms = Math.min(1f, spentArms + 0.4f);
+			}
+			regenDelay = 80;
 		}
 	}
 
@@ -1549,17 +1606,137 @@ public final class ParticleSwarm {
 		return p.isCreative() || p.isSpectator();
 	}
 
-	/** Energy comes back slowly once you stop spending it. */
-	private void updateEnergy(MinecraftClient mc, ClientPlayerEntity p) {
-		if (freeEnergy(p)) {
-			energy = ENERGY_MAX;
-			return;
-		}
-		if (energyDelay > 0) energyDelay--;
-		else energy = Math.min(ENERGY_MAX, energy + ENERGY_REGEN);
+	/** Everything that is currently out of your body, as a share of all your pixels (can go over 1). */
+	private float outRaw() {
+		return flightLoss + spentBody + spentFeet + ARM_SHARE * spentArms + heartLoss + pendingReturn
+			+ copies.size() * COPY_PIXELS + mines.size() * MINE_PIXELS + anchorPositions.size() * (1f / BLOCK_STEPS);
 	}
 
-	/** Hold I for the shield and O to squeeze. Both cost energy every tick. */
+	/** The share of your pixels that are free to use right now, 0 to 1. */
+	private float have() {
+		return freeMode ? 1f : MathHelper.clamp(1f - outRaw(), 0f, 1f);
+	}
+
+	/** Gives pixels back: whole body first, then feet, then hands. */
+	private void refund(float g) {
+		float t = Math.min(spentBody, g);
+		spentBody -= t;
+		g -= t;
+		t = Math.min(spentFeet, g);
+		spentFeet -= t;
+		g -= t;
+		t = Math.min(spentArms * ARM_SHARE, g);
+		spentArms -= t / ARM_SHARE;
+	}
+
+	/** Hearts set how many pixels you can have. Lost pixels grow back slowly, or fast while you hold [. */
+	private void updatePixels(MinecraftClient mc, ClientPlayerEntity p) {
+		freeMode = freeEnergy(p);
+		if (freeMode) {
+			spentBody = spentFeet = spentArms = pendingReturn = heartLoss = 0f;
+			lostRandom = lostFeet = lostArms = 0f;
+			return;
+		}
+		heartLoss = 1f - MathHelper.clamp(p.getHealth() / Math.max(1f, p.getMaxHealth()), 0.1f, 1f);
+		float rate = regenOn ? REGEN_CHANNEL : regenDelay <= 0 ? REGEN_SLOW : 0f;
+		if (regenDelay > 0) regenDelay--;
+		if (rate > 0f) {
+			spentBody = Math.max(0f, spentBody - rate);
+			spentFeet = Math.max(0f, spentFeet - rate);
+			spentArms = Math.max(0f, spentArms - rate * 2f);
+		}
+		lostRandom = MathHelper.clamp(flightLoss + spentBody + heartLoss + copies.size() * COPY_PIXELS, 0f, 1f);
+		lostFeet = MathHelper.clamp(spentFeet + mines.size() * MINE_PIXELS, 0f, 1f);
+		lostArms = MathHelper.clamp(spentArms, 0f, 1f);
+	}
+
+	/** Adds one flying pixel. */
+	private void addSuck(double px, double py, double pz, float cr, float cg, float cb, float share, int kind) {
+		if (suck.size() >= MAX_SUCK) {
+			if (kind == 1) pendingReturn = Math.max(0f, pendingReturn - share);
+			else if (kind == 0) refund(share);
+			return;
+		}
+		suck.add(new double[] {px, py, pz, 0, 0, 0, cr, cg, cb, 0, share, kind});
+	}
+
+	/** Pixels of dead mobs near you fly into you. */
+	private void updateSteal(MinecraftClient mc, ClientPlayerEntity p) {
+		boolean pixels = form != Form.HUMAN && haveForm && !freeEnergy(p) && p.isAlive();
+		stealPlayer = pixels ? p.getUuid() : null;
+		double[] d;
+		while ((d = deaths.poll()) != null) {
+			if (!pixels) continue;
+			float amount = (float) d[5];
+			if (outRaw() - flightLoss > 0.02f) p.sendMessage(Text.literal("Absorbing pixels from the fallen mob"), true);
+			for (int k = 0; k < 36; k++) {
+				addSuck(d[0] + (rng.nextDouble() - .5) * d[3], d[1] + rng.nextDouble() * d[4], d[2] + (rng.nextDouble() - .5) * d[3],
+					0.75f, 1f, 0.95f, amount / 36f, 0);
+			}
+		}
+	}
+
+	/** K: copies, mines and blocks turn into pixels that stream back into your body. */
+	private void absorbAll(ClientPlayerEntity p) {
+		pendingReturn += copies.size() * COPY_PIXELS + mines.size() * MINE_PIXELS;
+		for (Copy c : copies) {
+			if (c.n == 0) {
+				pendingReturn = Math.max(0f, pendingReturn - COPY_PIXELS);
+				continue;
+			}
+			int step = Math.max(1, c.n / 110);
+			float share = COPY_PIXELS / ((c.n + step - 1) / step);
+			for (int j = 0; j < c.n; j += step) addSuck(c.x[j], c.y[j], c.z[j], c.r[j], c.g[j], c.b[j], share, 1);
+		}
+		for (Mine mine : mines) {
+			float share = MINE_PIXELS / mine.colors.length;
+			for (float[] col : mine.colors) {
+				addSuck(mine.pos.x + (rng.nextDouble() - .5) * 0.9, mine.pos.y + 0.05, mine.pos.z + (rng.nextDouble() - .5) * 0.9,
+					col[0], col[1], col[2], share, 1);
+			}
+		}
+		mines.clear();
+		for (BlockPos at : anchorPositions) {
+			for (int k = 0; k < 80 && active > 0; k++) {
+				int i = rng.nextInt(active);
+				addSuck(at.getX() + rng.nextDouble(), at.getY() + rng.nextDouble(), at.getZ() + rng.nextDouble(), r[i], g[i], b[i], 0f, 2);
+			}
+		}
+	}
+
+	/** Moves the flying pixels towards you. They give their pixels back when they arrive. */
+	private void updateSuck(MinecraftClient mc, ClientPlayerEntity p) {
+		if (suck.isEmpty()) {
+			pendingReturn = 0f;
+			return;
+		}
+		double gx = p.getX(), gy = p.getY() + 0.9, gz = p.getZ();
+		java.util.Iterator<double[]> it = suck.iterator();
+		while (it.hasNext()) {
+			double[] s2 = it.next();
+			s2[9] += 1;
+			double dx = gx - s2[0], dy = gy - s2[1], dz = gz - s2[2];
+			double dist = Math.max(0.001, Math.sqrt(dx * dx + dy * dy + dz * dz));
+			if (dist < 0.5 || s2[9] > 75) {
+				int kind = (int) s2[11];
+				if (kind == 0) refund((float) s2[10]);
+				else if (kind == 1) pendingReturn = Math.max(0f, pendingReturn - (float) s2[10]);
+				it.remove();
+				continue;
+			}
+			double pull = 0.02 + s2[9] * 0.0045;
+			double flat = Math.max(0.001, Math.hypot(dx, dz));
+			double swirl = 0.03 * Math.min(1.0, dist / 3.0);
+			s2[3] = s2[3] * 0.85 + dx / dist * pull - dz / flat * swirl;
+			s2[4] = s2[4] * 0.85 + dy / dist * pull;
+			s2[5] = s2[5] * 0.85 + dz / dist * pull + dx / flat * swirl;
+			s2[0] += s2[3];
+			s2[1] += s2[4];
+			s2[2] += s2[5];
+		}
+	}
+
+	/** Hold I for the shield, O to squeeze and [ to pull your pixels back in. Shield and squeeze use up pixels while held. */
 	private void updateShieldSqueeze(MinecraftClient mc, ClientPlayerEntity p) {
 		long window = mc.getWindow().getHandle();
 		boolean sRaw = mc.currentScreen == null && InputUtil.isKeyPressed(window, GLFW.GLFW_KEY_I);
@@ -1570,18 +1747,39 @@ public final class ParticleSwarm {
 		boolean free = freeEnergy(p);
 		boolean canUse = form != Form.HUMAN && haveForm && active > 0 && p.isAlive() && !p.isSpectator() && mc.getServer() != null;
 
+		// ---- hold [ to pull your lost pixels back in
+		boolean gRaw = mc.currentScreen == null && InputUtil.isKeyPressed(window, REGEN_KEY);
+		boolean gPressed = gRaw && !regenWas;
+		regenWas = gRaw;
+		boolean pixelsUp = form != Form.HUMAN && haveForm && active > 0 && p.isAlive() && !p.isSpectator();
+		regenOn = pixelsUp && gRaw && !free && !shieldOn;
+		if (gPressed && !pixelsUp && p.isAlive() && !p.isSpectator()) {
+			p.sendMessage(Text.literal("Turn into pixels first (G)"), true);
+		} else if (gPressed && pixelsUp && !free) {
+			p.sendMessage(Text.literal(outRaw() - flightLoss - heartLoss - anchorPositions.size() / (float) BLOCK_STEPS > 0.01f
+				? "Pulling your pixels back in..." : "Your pixels are already full"), true);
+		}
+		if (regenOn) {
+			regenDelay = 20;
+			for (int k = 0; k < 4; k++) {
+				double a = rng.nextDouble() * Math.PI * 2, rad = 2.0 + rng.nextDouble() * 2.2;
+				addSuck(p.getX() + Math.cos(a) * rad, p.getY() + 0.05 + rng.nextDouble() * 0.6, p.getZ() + Math.sin(a) * rad,
+					0.5f, 0.95f, 1f, 0f, 2);
+			}
+		}
+
 		if ((sPressed || qPressed) && !canUse && p.isAlive() && !p.isSpectator()) {
 			p.sendMessage(Text.literal(form == Form.HUMAN || !haveForm ? "Turn into pixels first (G)" : "Shield and squeeze work in single player only"), true);
 		}
 
 		// ---- shield
 		if (shieldOn) {
-			if (!sRaw || !canUse || (!free && energy <= 0f)) {
-				if (canUse && !free && energy <= 0f) p.sendMessage(Text.literal("Out of pixel energy"), true);
+			if (!sRaw || !canUse || (!free && have() < 0.03f)) {
+				if (canUse && !free && have() < 0.03f) p.sendMessage(Text.literal("Out of pixels"), true);
 				shieldOn = false;
 			}
 		} else if (sPressed && canUse && !squeezeOn) {
-			if (!free && energy < 10f) p.sendMessage(Text.literal("Not enough pixel energy for the shield"), true);
+			if (!free && have() < 0.10f) p.sendMessage(Text.literal("Not enough pixels for the shield (needs 10%)"), true);
 			else {
 				shieldOn = true;
 				shieldAge = 0;
@@ -1590,14 +1788,14 @@ public final class ParticleSwarm {
 
 		// ---- squeeze: you only stand up again when there is room
 		if (squeezeOn) {
-			boolean keep = qRaw && canUse && (free || energy > 0f) && !p.getAbilities().flying;
+			boolean keep = qRaw && canUse && (free || have() >= 0.03f) && !p.getAbilities().flying;
 			if (!keep && (canStand(p) || !canUse)) {
 				squeezeOn = false;
 			} else if (!keep && !canStand(p)) {
 				if (qPressed || sRaw) p.sendMessage(Text.literal("Not enough room to stand up"), true);
 			}
 		} else if (qPressed && canUse && !shieldOn) {
-			if (!free && energy < 10f) p.sendMessage(Text.literal("Not enough pixel energy to squeeze"), true);
+			if (!free && have() < 0.06f) p.sendMessage(Text.literal("Not enough pixels to squeeze (needs 6%)"), true);
 			else if (p.getAbilities().flying) p.sendMessage(Text.literal("Land first to squeeze"), true);
 			else {
 				squeezeOn = true;
@@ -1607,8 +1805,8 @@ public final class ParticleSwarm {
 
 		if (shieldOn) {
 			shieldAge++;
-			if (!free) energy = Math.max(0f, energy - SHIELD_DRAIN);
-			energyDelay = 25;
+			if (!free) spentBody = Math.min(1f, spentBody + SHIELD_DRAIN);
+			regenDelay = 60;
 			runShield(mc, p);
 		} else {
 			shieldAge = 0;
@@ -1616,17 +1814,17 @@ public final class ParticleSwarm {
 		}
 		if (squeezeOn) {
 			squeezeAge++;
-			if (!free && qRaw) energy = Math.max(0f, energy - SQUEEZE_DRAIN);
-			if (qRaw) energyDelay = 25;
+			if (!free && qRaw) spentBody = Math.min(1f, spentBody + SQUEEZE_DRAIN);
+			if (qRaw) regenDelay = 60;
 			squeezeDoors(mc, p, free);
 		} else {
 			squeezePass = 0;
 		}
 
-		// arrows the shield stopped: spend energy and throw pixels
+		// arrows the shield stopped: each one burns some pixels, and pixels fly off the wall
 		double[] hit;
 		while ((hit = shieldHits.poll()) != null) {
-			if (!free) energy = Math.max(0f, energy - SHIELD_BLOCK_COST);
+			if (!free) spentBody = Math.min(1f, spentBody + SHIELD_BLOCK_COST);
 			for (int k = 0; k < 14 && active > 0; k++) {
 				int i = rng.nextInt(active);
 				addDebris(hit[0], hit[1], hit[2], r[i], g[i], b[i], 0.3);
@@ -1652,13 +1850,13 @@ public final class ParticleSwarm {
 			&& st.contains(Properties.OPEN) && !st.get(Properties.OPEN);
 		final double destX = door.getX() + 0.5 + dx, destY = p.getY(), destZ = door.getZ() + 0.5 + dz;
 		boolean room = closed && p.getWorld().isSpaceEmpty(p, p.getBoundingBox().offset(destX - p.getX(), 0, destZ - p.getZ()));
-		if (!room || (!free && energy < 8f)) {
+		if (!room || (!free && have() < 0.05f)) {
 			squeezePass = 0;
 			return;
 		}
 		if (++squeezePass < 10) return; // push against the door for half a second
 		squeezePass = 0;
-		if (!free) energy = Math.max(0f, energy - 8f);
+		if (!free) spentBody = Math.min(1f, spentBody + 0.04f);
 		final java.util.UUID id = p.getUuid();
 		server.execute(() -> {
 			ServerPlayerEntity sp = server.getPlayerManager().getPlayer(id);
@@ -1746,13 +1944,13 @@ public final class ParticleSwarm {
 				int bx = cx + spot[k][0] - 40, by = cy + spot[k][1] - 17;
 				boolean cooling = s != null && s.moveCooldown[move] > 0;
 				boolean poor = s != null && MinecraftClient.getInstance().player != null
-					&& !freeEnergy(MinecraftClient.getInstance().player) && s.energy < MOVE_COST[move];
+					&& !freeEnergy(MinecraftClient.getInstance().player) && s.have() < MOVE_NEED[move];
 				int back = k == hover ? 0xEE2A7FA8 : 0xCC101820;
 				c.fill(bx - 1, by - 1, bx + 81, by + 35, k == hover ? 0xFF8FE3FF : 0xFF3A4A58);
 				c.fill(bx, by, bx + 80, by + 34, back);
 				int colour = poor ? 0xFFFF6B6B : cooling ? 0xFF9AA5AE : 0xFFFFFFFF;
 				c.drawCenteredTextWithShadow(textRenderer, Text.literal(MOVE_NAMES[move]), bx + 40, by + 7, colour);
-				String note = poor ? "no energy" : cooling ? "recharging" : "cost " + (int) MOVE_COST[move];
+				String note = poor ? "not enough pixels" : cooling ? "recharging" : "uses " + (int) (MOVE_NEED[move] * 100) + "% pixels";
 				c.drawCenteredTextWithShadow(textRenderer, Text.literal(note), bx + 40, by + 20, colour);
 			}
 			c.fill(cx - 3, cy - 3, cx + 3, cy + 3, 0xFFFFFFFF);
@@ -1773,18 +1971,18 @@ public final class ParticleSwarm {
 		}
 	}
 
-	/** The pixel energy bar (left) and the survival flight bar (right), above the hotbar. */
+	/** The pixels you have left (left) and the survival flight bar (right), above the hotbar. */
 	private void drawEnergyBar(DrawContext context) {
 		MinecraftClient mc = MinecraftClient.getInstance();
 		if (mc.player == null || mc.options.hudHidden || !haveForm || form == Form.HUMAN) return;
 		int w = context.getScaledWindowWidth(), h = context.getScaledWindowHeight();
 		int x = w / 2 - 91, y = h - 62, len = 90;
-		float fill = MathHelper.clamp(energy / ENERGY_MAX, 0f, 1f);
+		float fill = have();
 		boolean low = fill < 0.25f && !freeEnergy(mc.player);
 		context.fill(x - 1, y - 1, x + len + 1, y + 6, 0xFF000000);
 		context.fill(x, y, x + len, y + 5, 0xFF1B2630);
 		context.fill(x, y, x + (int) (len * fill), y + 5, low ? 0xFFFF8A3D : 0xFF35D0FF);
-		String label = "Pixels " + (int) energy + (shieldOn ? "  SHIELD" : squeezeOn ? "  SQUEEZE" : "");
+		String label = "Pixels " + (int) (fill * 100) + "%" + (shieldOn ? "  SHIELD" : squeezeOn ? "  SQUEEZE" : regenOn ? "  GROWING" : "");
 		context.drawText(mc.textRenderer, label, x, y - 10, 0xFFFFFFFF, true);
 		if (!freeEnergy(mc.player) && (flightLoss > 0f || mc.player.getAbilities().flying)) {
 			int x2 = w / 2 + 1;
@@ -1857,6 +2055,7 @@ public final class ParticleSwarm {
 			}
 			blast(mc, p, mid, 3.5, 6f, 0.9);
 		}
+		if (!freeEnergy(p)) spentBody = Math.min(1f, spentBody + copies.size() * COPY_PIXELS); // used up in the blast
 		copies.clear();
 	}
 
@@ -1903,8 +2102,9 @@ public final class ParticleSwarm {
 			mine.colors[k] = new float[] {r[i], g[i], b[i]};
 		}
 		mines.add(mine);
-		if (mines.size() > MAX_MINES) mines.remove(0);
-		p.sendMessage(Text.literal("Pixel mine placed (" + mines.size() + "/" + MAX_MINES + ")"), true);
+		int maxMines = Math.max(1, Math.round(MAX_MINES * (1f - heartLoss)));
+		while (mines.size() > maxMines) mines.remove(0);
+		p.sendMessage(Text.literal("Pixel mine placed (" + mines.size() + "/" + maxMines + ") - it holds " + (int) (MINE_PIXELS * 100) + "% of your pixels from your feet"), true);
 		return true;
 	}
 
@@ -1923,6 +2123,7 @@ public final class ParticleSwarm {
 				}
 			}
 			blast(mc, p, mine.pos.add(0, 0.5, 0), 2.5, 10f, 0.8);
+			if (!freeEnergy(p)) spentFeet = Math.min(1f, spentFeet + MINE_PIXELS); // the pixels in it are gone now
 			it.remove();
 		}
 	}
@@ -2076,7 +2277,7 @@ public final class ParticleSwarm {
 
 	/** Draws the mines and the loose pixels from explosions. */
 	private void drawMoves(MatrixStack matrices, Vec3d cam) {
-		if (mines.isEmpty() && debris.isEmpty()) return;
+		if (mines.isEmpty() && debris.isEmpty() && suck.isEmpty()) return;
 		Matrix4f m = matrices.peek().getPositionMatrix();
 		BufferBuilder buf = Tessellator.getInstance().begin(VertexFormat.DrawMode.QUADS, VertexFormats.POSITION_COLOR);
 		for (int k = 0; k < 4; k++) buf.vertex(m, 0f, 0f, 0f).color(0f, 0f, 0f, 1f);
@@ -2095,6 +2296,10 @@ public final class ParticleSwarm {
 			float h = 0.035f * (float) Math.min(1.0, d[9] / 10.0);
 			cube(buf, m, (float) (d[0] - cam.x), (float) (d[1] - cam.y), (float) (d[2] - cam.z), h,
 				(float) d[6] * light, (float) d[7] * light, (float) d[8] * light);
+		}
+		for (double[] f : suck) {
+			cube(buf, m, (float) (f[0] - cam.x), (float) (f[1] - cam.y), (float) (f[2] - cam.z), 0.045f,
+				Math.min(1f, (float) f[6] * light * 1.2f), Math.min(1f, (float) f[7] * light * 1.2f), Math.min(1f, (float) f[8] * light * 1.2f));
 		}
 		RenderSystem.setShader(GameRenderer::getPositionColorProgram);
 		RenderSystem.disableCull();
@@ -2368,13 +2573,13 @@ public final class ParticleSwarm {
 		}
 		if (form == Form.SWARM && p.getAbilities().flying) {
 			flightLoss = Math.min(1f, flightLoss + dt / (float) FLIGHT_TICKS);
-			if (flightLoss >= 1f && !flightExhausted) {
+			if (outRaw() >= 1f && !flightExhausted) {
 				flightExhausted = true;
 				p.sendMessage(Text.literal("Out of pixels - they are coming back"), true);
 			}
 		} else {
 			flightLoss = Math.max(0f, flightLoss - dt / (float) REGEN_TICKS);
-			if (flightLoss <= 0f) flightExhausted = false;
+			if (flightLoss <= 0f && outRaw() < 0.95f) flightExhausted = false;
 		}
 	}
 
@@ -2429,7 +2634,13 @@ public final class ParticleSwarm {
 
 	/** True while this particle has been used up by flying. */
 	private boolean isLost(int i) {
-		return flightLoss > 0f && ((i * 61) % 100) < flightLoss * 100f;
+		if (lostRandom > 0f && ((i * 61) % 100) < lostRandom * 100f) return true;
+		if (lostFeet > 0f && i < lostFeet * Math.max(1, active)) return true; // the lowest pixels are your feet
+		if (lostArms > 0f && body != null && bodyOrder != null && i < bodyOrder.length) {
+			int part = body.part[bodyOrder[i]];
+			if ((part == Template.R_ARM || part == Template.L_ARM) && ((i * 61) % 100) < lostArms * 100f) return true;
+		}
+		return false;
 	}
 
 	public void tick(MinecraftClient mc, ClientPlayerEntity p) {
